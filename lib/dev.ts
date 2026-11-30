@@ -13,5 +13,6 @@ export const DEV_PAGES: DevPage[] = [
   { href: "/games/snug/lab/sounds", name: "Snug sound lab", about: "Every sound choice, side by side" },
   { href: "/games/snug/lab/reveal", name: "Snug reveal lab", about: "The month's reveal, finished four ways" },
   { href: "/games/snug/lab/opening", name: "Snug opening and win lab", about: "How every board sews itself in, and ideas for the finish" },
+  { href: "/games/snug/lab/themes", name: "Snug theme lab", about: "Seasonal decorations at phone and computer sizes" },
   { href: "/recipes/looks", name: "Recipes looks", about: "Look directions for Recipes, side by side" },
 ];

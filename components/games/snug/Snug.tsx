@@ -18,6 +18,8 @@ import { applySoundSettings, audioRunning, holdAudio, loadSoundSettings, setGame
 import { SoundCard } from "./soundSettings";
 import { Finishing, OPEN_MS, SETTLE_MS, SWITCH_MS, UNSEW_MS, Sewing, WIN_DELAY_MS, WIN_PULL_MS, boardSewStyle, pieceSewStyle, pullDelays, type SewDir } from "./sewing";
 import { Basket } from "./basket";
+import { DECOR_FABRICS, DecorFrame, LabelDecor, SnowBehind, SnugTitle } from "./decor";
+import { themeFor, type Decor } from "./themes";
 import CalendarMonthOutlinedIcon from "@mui/icons-material/CalendarMonthOutlined";
 import VolumeOffOutlinedIcon from "@mui/icons-material/VolumeOffOutlined";
 import VolumeUpOutlinedIcon from "@mui/icons-material/VolumeUpOutlined";
@@ -191,8 +193,8 @@ const LAB_DATE = "2029-01-01";
 /** The real page's gap above the game (measured on /games/snug): the lab's test quilt is sized as if it had the same. */
 const pageTop = () => (window.innerWidth < 600 ? 24 : 32);
 
-/** The sound lab's test quilt: a real Snug board that saves nothing. Remount it (a new `key`) to reset. */
-export function SnugPlayground({ quickHelp }: { quickHelp: boolean }) {
+/** The labs' test quilt: a real Snug board that saves nothing, wearing `decor` (none unless given). Remount it (a new `key`) to reset. */
+export function SnugPlayground({ quickHelp, decor = null }: { quickHelp: boolean; decor?: Decor | null }) {
   const puzzle = useMemo(() => generatePuzzle(LAB_DATE, YARNS.length), []);
   return (
     <SnugDay
@@ -203,6 +205,7 @@ export function SnugPlayground({ quickHelp }: { quickHelp: boolean }) {
       shareUrl={SHARE_URL}
       moreGames={{ href: "/games", newTab: false }}
       lab={{ quickHelp }}
+      decor={decor}
     />
   );
 }
@@ -330,6 +333,7 @@ function SnugDay({
   moreGames,
   saveHref,
   lab,
+  decor: decorGiven,
   opening = "open",
   onOpened,
 }: {
@@ -342,6 +346,8 @@ function SnugDay({
   saveHref?: string;
   /** The sound lab's test quilt: nothing is saved, and `quickHelp` unlocks the spare and unlimited hints at once. */
   lab?: { quickHelp: boolean };
+  /** The seasonal look; left out, it comes from the puzzle's date (`themeFor`). */
+  decor?: Decor | null;
   /** How this board sews itself in: slowly when the game opens, quicker when switching days. */
   opening?: "open" | "switch";
   /** Called once this board's opening is over or skipped, or when the player leaves for another day. */
@@ -493,6 +499,7 @@ function SnugDay({
   const topRef = useRef<HTMLDivElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const inLab = !!lab;
+  const decor = useMemo(() => (decorGiven === undefined ? themeFor(dateKey) : decorGiven), [decorGiven, dateKey]);
 
   // Measured before the first paint, so a new day never shows a frame laid out at the wrong size.
   useLayoutEffect(() => {
@@ -1131,13 +1138,15 @@ function SnugDay({
     setSelected(null);
   };
 
+  /** Every solution patch in its spot and every spare in the basket. */
+  const solved = (all: PieceState[]) =>
+    all.map((p) => {
+      const s = puzzle.solution[p.id];
+      return s ? { ...p, cells: s.cells, at: { x: s.x, y: s.y }, loose: false } : { ...p, at: null, loose: false };
+    });
+
   const reveal = () => {
-    setPieces((all) =>
-      all.map((p) => {
-        const s = puzzle.solution[p.id];
-        return s ? { ...p, cells: s.cells, at: { x: s.x, y: s.y }, loose: false } : { ...p, at: null, loose: false };
-      }),
-    );
+    setPieces(solved);
     setRevealing(true);
     setShowCard(false);
   };
@@ -1236,7 +1245,8 @@ function SnugDay({
 
   return (
     <div ref={rootRef} style={{ fontFamily: FONT, color: INK, width: "100%", userSelect: "none" }}>
-      <QuiltBackdrop dateKey={dateKey} />
+      <QuiltBackdrop dateKey={dateKey} fabrics={decor ? DECOR_FABRICS[decor.fabrics] : undefined} />
+      {decor && <SnowBehind snow={decor.snow} />}
       <KnitDefs />
       {showHowTo && <HowToPlay onClose={tap(closeHowTo)} touch={coarsePointer} spares={puzzle.spares} />}
       {showSound && <SoundCard settings={sound} onChange={setSound} onClose={closeSound} touch={coarsePointer} />}
@@ -1264,9 +1274,14 @@ function SnugDay({
 
       <div style={panelStyle}>
         <PanelStitches seed={`panel:${dateKey}`} />
+        {decor && <DecorFrame decor={decor} finishing={finishing} seed={dateKey} />}
         <div ref={topRef}>
         {(() => {
-          const title = <div style={{ fontFamily: SCRIPT, fontSize: compact ? 42 : 64, lineHeight: 0.9, color: BINDING, fontWeight: 700 }}>Snug</div>;
+          const title = (
+            <div style={{ fontFamily: SCRIPT, fontSize: compact ? 42 : 64, lineHeight: 0.9, color: BINDING, fontWeight: 700 }}>
+              <SnugTitle hat={!!decor?.hat} />
+            </div>
+          );
           const dateNav = lab ? (
             <div style={{ fontSize: compact ? 12.5 : 14, marginTop: compact ? 0 : 4, opacity: 0.75 }}>
               Sound test quilt &middot; {puzzle.level?.name}
@@ -1629,6 +1644,20 @@ function SnugDay({
                     small={compact}
                     tight={compact}
                     onClick={() => {
+                      clearHistory();
+                      setCarry(null);
+                      setSelected(null);
+                      setPieces(solved);
+                    }}
+                  >
+                    Fill it
+                  </Btn>
+                )}
+                {lab && phase === "playing" && !paused && !compact && (
+                  <Btn
+                    small={compact}
+                    tight={compact}
+                    onClick={() => {
                       stopClock();
                       sfx("pause");
                       setPaused(true);
@@ -1637,13 +1666,13 @@ function SnugDay({
                     Pause
                   </Btn>
                 )}
-                {/* Phones offer one help at a time, the free spare first, so the row stays on one line. */}
-                {canMarkSpare && (
+                {/* Phones offer one help at a time, the free spare first (in the lab, Fill it), so the row stays on one line. */}
+                {canMarkSpare && !(compact && lab) && (
                   <HelpBtn seen={helpSeen} id="spare" small={compact} tight={compact} onClick={markSpare}>
                     {compact ? "Spare" : "Mark a spare"}
                   </HelpBtn>
                 )}
-                {canHint && !(compact && canMarkSpare) && (
+                {canHint && !(compact && (canMarkSpare || lab)) && (
                   <HelpBtn seen={helpSeen} id={lab?.quickHelp ? "hint" : `hint${hintIds.length}`} small={compact} tight={compact} onClick={applyHint}>
                     {hintIds.length === 0
                       ? compact ? "Hint" : "Use a hint"
@@ -1706,7 +1735,7 @@ function SnugDay({
             </div>
           )}
         </div>
-        <QuiltLabel link={moreGames} />
+        <QuiltLabel link={moreGames}>{decor && <LabelDecor label={decor.label} />}</QuiltLabel>
       </div>
     </div>
   );
