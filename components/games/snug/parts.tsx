@@ -6,7 +6,7 @@ import { formatDuration } from "../daily";
 import { makeRng } from "../daily";
 import { SHAPES, bounds, outlinePath, rotateCW, type Cell } from "./pieces";
 import { StitchBorder, Stitching, insetCellLoops, stitchLoops } from "./stitches";
-import { BINDING, LINEN, THREAD, YARNS, quiltBackground } from "./quilt";
+import { BINDING, EVERYDAY_FABRICS, LINEN, THREAD, YARNS, quiltBackground, type QuiltFabrics } from "./quilt";
 import type { Stats } from "./records";
 
 /** SVG units per grid cell. */
@@ -372,8 +372,8 @@ export function ResultCard(props: {
 }
 
 /** Paints the date's patchwork quilt behind the whole page while mounted. */
-export function QuiltBackdrop({ dateKey }: { dateKey: string }) {
-  const quilt = useMemo(() => quiltBackground(dateKey), [dateKey]);
+export function QuiltBackdrop({ dateKey, fabrics = EVERYDAY_FABRICS }: { dateKey: string; fabrics?: QuiltFabrics }) {
+  const quilt = useMemo(() => quiltBackground(dateKey, fabrics), [dateKey, fabrics]);
   return (
     <GlobalStyles
       styles={{
@@ -819,7 +819,8 @@ function StatsRow({ stats, compact }: { stats: Stats; compact: boolean }) {
 }
 
 /** A maker's label sewn into the panel's bottom edge, the way quilters sign their work. */
-export function QuiltLabel({ link }: { link: MoreGamesLink }) {
+/** `children` adds a small decoration, placed against the label's own box. */
+export function QuiltLabel({ link, children }: { link: MoreGamesLink; children?: ReactNode }) {
   return (
     <a
       href={link.href}
@@ -846,6 +847,7 @@ export function QuiltLabel({ link }: { link: MoreGamesLink }) {
       <StitchBorder inset={3.5} radius={2} color={RUST_THREAD} width={1.2} stitch={3.5} gap={2.5} seed="maker-label" />
       <span style={{ display: "block", fontFamily: SCRIPT, fontSize: 19, fontWeight: 700, color: BINDING }}>Sewn by Bryce</span>
       <span style={{ display: "block", fontSize: 10, letterSpacing: 0.6, opacity: 0.7 }}>bstocksharp.dev</span>
+      {children}
     </a>
   );
 }

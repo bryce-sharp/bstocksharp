@@ -13,7 +13,7 @@ const GRID = 6;
 
 type Draw = (rng: Rng, a: string, b: string) => string;
 
-export const FABRIC_STYLES = ["Polka dots", "Gingham", "Stripes", "Half-square triangles", "Nine-patch", "Florals", "Plaid"];
+export const FABRIC_STYLES = ["Polka dots", "Gingham", "Stripes", "Half-square triangles", "Nine-patch", "Florals", "Plaid", "Snowflakes"];
 
 const patchStyles: Draw[] = [
   // Polka dots.
@@ -73,7 +73,39 @@ const patchStyles: Draw[] = [
     }
     return s;
   },
+  // Snowflakes: six-armed flakes with a tick on each arm.
+  (rng, a, b) => {
+    let s = `<rect width="${PATCH}" height="${PATCH}" fill="${a}"/>`;
+    for (let i = 0; i < 5; i++) {
+      const cx = 16 + rng.int(PATCH - 32);
+      const cy = 16 + rng.int(PATCH - 32);
+      const r = 7 + rng.int(6);
+      const turn = rng.next() * 60;
+      let d = "";
+      for (let k = 0; k < 6; k++) {
+        const ang = ((turn + k * 60) * Math.PI) / 180;
+        const at = (len: number, off = 0) => `${(cx + Math.cos(ang + off) * len).toFixed(1)} ${(cy + Math.sin(ang + off) * len).toFixed(1)}`;
+        d += `M${cx} ${cy}L${at(r)}M${at(r * 0.55)}L${at(r * 0.8, 0.45)}M${at(r * 0.55)}L${at(r * 0.8, -0.45)}`;
+      }
+      s += `<path d="${d}" stroke="${b}" stroke-width="1.8" stroke-linecap="round" fill="none"/>`;
+    }
+    return s;
+  },
 ];
+
+/** The colors and fabric styles (indexes into FABRIC_STYLES) the backdrop quilt is cut from. */
+export type QuiltFabrics = { colors: string[]; styles: number[] };
+export const EVERYDAY_FABRICS: QuiltFabrics = { colors: FABRICS, styles: [0, 1, 2, 3, 4, 5, 6] };
+/** Winter flannel: cranberry, pine, cream and oatmeal, mostly checks and plaids. */
+export const FLANNEL_FABRICS: QuiltFabrics = {
+  colors: ["#8e3434", "#2f5a46", "#ebe2cd", "#b9a27e", "#3d4f6b", "#a8483c", "#d8cfba", "#5f7d58"],
+  styles: [0, 1, 2, 4, 6, 7],
+};
+/** Frost: icy blues, slate and snow white. */
+export const FROST_FABRICS: QuiltFabrics = {
+  colors: ["#a8c0d4", "#e8eef2", "#6f8ca6", "#cfd9e0", "#4f6882", "#f2efe6", "#93a7b5"],
+  styles: [0, 2, 3, 4, 7],
+};
 
 const PUFF_DEFS =
   `<defs><radialGradient id="puff" cx=".45" cy=".4" r=".75"><stop offset="0" stop-color="#fff" stop-opacity=".16"/>` +
@@ -107,16 +139,16 @@ export function fabricSwatch(style: number, a: string, b: string): string {
 }
 
 /** A tileable patchwork quilt as an SVG data URL; the patches change with the date. */
-export function quiltBackground(dateKey: string): string {
+export function quiltBackground(dateKey: string, fabrics: QuiltFabrics = EVERYDAY_FABRICS): string {
   const rng = makeRng(`snug-quilt:${dateKey}`);
   const size = PATCH * GRID;
   let body = "";
   for (let y = 0; y < GRID; y++) {
     for (let x = 0; x < GRID; x++) {
-      const a = rng.pick(FABRICS);
-      let b = rng.pick(FABRICS);
-      while (b === a) b = rng.pick(FABRICS);
-      body += `<svg x="${x * PATCH}" y="${y * PATCH}" width="${PATCH}" height="${PATCH}">${patchSvg(rng, rng.int(patchStyles.length), a, b)}</svg>`;
+      const a = rng.pick(fabrics.colors);
+      let b = rng.pick(fabrics.colors);
+      while (b === a) b = rng.pick(fabrics.colors);
+      body += `<svg x="${x * PATCH}" y="${y * PATCH}" width="${PATCH}" height="${PATCH}">${patchSvg(rng, fabrics.styles[rng.int(fabrics.styles.length)]!, a, b)}</svg>`;
     }
   }
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">${PUFF_DEFS}${body}</svg>`;

@@ -19,3 +19,5 @@ export const SnugLab = dynamic(() => import("./MonthLab").then((m) => m.MonthLab
 export const SnugSoundLab = dynamic(() => import("./SoundLab").then((m) => m.SoundLab), { ssr: false, loading: Loading });
 export const SnugRevealLab = dynamic(() => import("./RevealLab").then((m) => m.RevealLab), { ssr: false, loading: Loading });
 export const SnugOpeningLab = dynamic(() => import("./OpeningLab").then((m) => m.OpeningLab), { ssr: false, loading: Loading });
+export const SnugThemeLab = dynamic(() => import("./ThemeLab").then((m) => m.ThemeLab), { ssr: false, loading: Loading });
+export const SnugThemeStage = dynamic(() => import("./ThemeLab").then((m) => m.ThemeStage), { ssr: false, loading: Loading });
