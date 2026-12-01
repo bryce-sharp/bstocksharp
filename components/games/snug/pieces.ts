@@ -57,6 +57,14 @@ export function bounds(cells: readonly Cell[]) {
   };
 }
 
+/** The middle of the top-row square nearest the shape's middle, in squares from the left: where a tag hangs so it touches the patch itself. */
+export function topAnchorX(cells: readonly Cell[]): number {
+  const top = Math.min(...cells.map((c) => c[1]));
+  const mid = bounds(cells).w / 2;
+  const xs = cells.filter((c) => c[1] === top).map((c) => c[0] + 0.5);
+  return xs.reduce((best, x) => (Math.abs(x - mid) < Math.abs(best - mid) ? x : best));
+}
+
 /** The distinct rotations of a shape (no reflections; players can only turn pieces). */
 export function rotations(cells: readonly Cell[]): Cell[][] {
   const seen = new Set<string>();

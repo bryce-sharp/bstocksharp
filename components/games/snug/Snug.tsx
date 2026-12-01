@@ -3,7 +3,7 @@ import { addDays, formatDuration, formatLongDate, formatShortDate, loadAttempt, 
 import { generatePuzzle, type Puzzle } from "./generator";
 import { loadPuzzle } from "./puzzles";
 import { PUZZLE_VERSION } from "./version";
-import { bounds, cellKey, rotateCCW, rotateCW, shapeClass, shapeKey, type Cell } from "./pieces";
+import { bounds, cellKey, rotateCCW, rotateCW, shapeClass, shapeKey, topAnchorX, type Cell } from "./pieces";
 import { BINDING, LINEN, YARNS } from "./quilt";
 import { StitchBorder } from "./stitches";
 import { useFloatingHeader } from "@/components/shared/SlidingHeader";
@@ -1514,7 +1514,8 @@ function SnugDay({
                         position: "absolute",
                         left: 0,
                         top: 0,
-                        transform: `translate(${pos.x + (w * cell * pos.s) / 2}px, ${pos.y}px)`,
+                        // Over the patch's own top square, not the middle of its box, which can be another patch's square on the quilt.
+                        transform: `translate(${pos.x + topAnchorX(p.cells) * cell * pos.s}px, ${pos.y}px)`,
                         transition: dragged ? "none" : "transform 220ms cubic-bezier(.2,.9,.3,1.15)",
                         zIndex: lifted ? 51 : 45,
                         pointerEvents: "none",
@@ -1523,7 +1524,7 @@ function SnugDay({
                       <div
                         className={lifting ? "snug-tag-swing" : undefined}
                         style={{
-                          transform: "translate(-50%, -100%) rotate(-4deg)",
+                          transform: "translate(-50%, -75%) rotate(-4deg)",
                           fontSize: 12,
                           fontFamily: FONT,
                           fontWeight: 600,
