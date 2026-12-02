@@ -6,6 +6,7 @@ import FitnessCenterIcon from "@mui/icons-material/FitnessCenter";
 import MonitorWeightIcon from "@mui/icons-material/MonitorWeight";
 import SavingsIcon from "@mui/icons-material/Savings";
 import SportsEsportsIcon from "@mui/icons-material/SportsEsports";
+import TerminalIcon from "@mui/icons-material/Terminal";
 
 // The registry of sub-apps in the hub. Add an app here (plus its route folder)
 // and it shows up in the Hub launcher and the header app-switcher automatically.
@@ -95,6 +96,18 @@ export const APPS: AppDef[] = [
     nav: [
       { label: "Gallery", href: "/games" },
       { label: "Snug", href: "/games/snug" },
+    ],
+  },
+  {
+    slug: "misc",
+    name: "Misc",
+    tagline: "Odds and ends, starting with ASCII art",
+    href: "/misc",
+    Icon: TerminalIcon,
+    accent: "#8f7fd8",
+    nav: [
+      { label: "Gallery", href: "/misc" },
+      { label: "Winter night", href: "/misc/winter" },
     ],
   },
 ];
