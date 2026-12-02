@@ -122,13 +122,17 @@ export function travelerFigure(s: WinterSettings): FigureKind {
   return s.extras[s.travelerKind] ? traveler.withExtra : traveler.plain;
 }
 
+/** The page address value for a traveler or companion picked as "None". */
+export const NONE = "none";
+
 /** The default settings, with the traveler drawing and companion that the page address names. */
-export function settingsFor(figure?: FigureKind, companion?: CompanionKind): WinterSettings {
+export function settingsFor(figure?: FigureKind | typeof NONE, companion?: CompanionKind | typeof NONE): WinterSettings {
   const kind = TRAVELER_KINDS.find((k) => figure === TRAVELERS[k].plain || figure === TRAVELERS[k].withExtra);
   return {
     ...DEFAULT_SETTINGS,
+    ...(figure === NONE && { traveler: false }),
     ...(kind && { travelerKind: kind, extras: { ...DEFAULT_SETTINGS.extras, [kind]: figure === TRAVELERS[kind].withExtra } }),
-    ...(companion && { companionKind: companion }),
+    ...(companion === NONE ? { companion: false } : companion && { companionKind: companion }),
   };
 }
 
@@ -272,8 +276,7 @@ export class WinterScene {
     };
   }
 
-  /** Paints the nearest trees first and skips the cells they already cover, so hidden parts of farther trees cost nothing. */
-  /** Paints the trees nearest first and returns the cells they cover. */
+  /** Paints the nearest trees first, skipping cells they already cover, and returns the cells they cover. */
   private paintSpruces(trees: Tree[]): Uint8Array {
     const taken = new Uint8Array(this.cols * this.rows);
     for (const t of trees.sort((a, b) => b.depth - a.depth)) paintSpruce(this.base, this.rng, t.x, t.by, t.height, t.depth, taken);
@@ -284,7 +287,10 @@ export class WinterScene {
     const { cols, rows, rng, base } = this;
     const w = clamp(Math.round(cols * 0.1), 11, 31) | 1;
     const h = clamp(Math.round(rows * 0.3), 10, 30);
-    const fire: Fire = { x: Math.floor(cols / 2), y: Math.round(rows * 0.86), w, h, heat: new Float32Array(w * h), shown: new Float32Array(w * h) };
+    // On a narrow screen the fire moves right, so the traveler and companion still fit on its left.
+    const seated = this.figure ? figureSize(FIGURES[this.figure]).width + (this.pet ? figureSize(COMPANIONS[this.pet]).width : 0) : 0;
+    const fireX = Math.min(cols - 1 - Math.floor(w / 2), Math.max(Math.floor(cols / 2), seated + 2 + Math.floor(w / 2)));
+    const fire: Fire = { x: fireX, y: Math.round(rows * 0.86), w, h, heat: new Float32Array(w * h), shown: new Float32Array(w * h) };
     this.fire = fire;
     this.addLights([{ x: fire.x, y: fire.y - h * 0.3, reach: rows * 0.5 }]);
     this.stars = paintStars(base, rng, this.groundTop);
@@ -299,7 +305,7 @@ export class WinterScene {
       const tree = this.treeAt(depth, 0);
       const open = depth < 0.3 ? 0 : cols * (0.06 + (0.25 * (depth - 0.3)) / 0.7) + tree.height * 0.32;
       const side = rng.next() < 0.5 ? -1 : 1;
-      tree.x = Math.round(cols / 2 + side * (open + rng.next() * Math.max(cols * 0.1, cols * 0.55 - open * 0.5)));
+      tree.x = Math.round(cols / 2 + (fire.x - Math.floor(cols / 2)) + side * (open + rng.next() * Math.max(cols * 0.1, cols * 0.55 - open * 0.5)));
       return tree;
     });
     this.paintSpruces(trees);
@@ -664,7 +670,6 @@ export class WinterScene {
     [this.r[i], this.g[i], this.b[i]] = c;
   }
 
-  /** Curtains of light: a bright, wavy lower edge with faint rays rising from it. */
   /** Drawn after the glow so firelight catches only the side facing the fire, keeping the figure's shape. */
   private composeFigure(figure: Figure, glow: number) {
     const { cols, ch, r, g, b } = this;
@@ -698,6 +703,7 @@ export class WinterScene {
     }
   }
 
+  /** Curtains of light: a bright, wavy lower edge with faint rays rising from it. */
   private composeAurora() {
     const { cols, rows, ch, r, g, b } = this;
     const t = this.clock.aurora;

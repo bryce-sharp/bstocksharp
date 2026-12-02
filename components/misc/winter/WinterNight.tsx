@@ -19,6 +19,7 @@ import TuneIcon from "@mui/icons-material/Tune";
 import { useFloatingHeader } from "@/components/shared/SlidingHeader";
 import {
   DEFAULT_SETTINGS,
+  NONE,
   PART_SPEED_LIMITS,
   SCENES,
   SETTING_LIMITS,
@@ -77,7 +78,6 @@ const togglesFor = (def: SceneDef): Toggle[] => (hasFire(def) ? ["glow", "moon"]
 const SWITCH_SX = { "& .Mui-checked": { color: ACCENT }, "& .Mui-checked + .MuiSwitch-track": { bgcolor: ACCENT } };
 
 const SCENE_CHOICES = SCENES.map((sc) => ({ value: sc.kind, label: sc.name }));
-const NONE = "none";
 const TRAVELER_CHOICES = [...TRAVELER_KINDS.map((kind) => ({ value: kind, label: TRAVELERS[kind].name })), { value: NONE, label: "None" }];
 const COMPANION_CHOICES = [...COMPANION_KINDS.map((kind) => ({ value: kind, label: COMPANIONS[kind].name })), { value: NONE, label: "None" }];
 
@@ -201,8 +201,8 @@ export default function WinterNight({
   companion,
 }: {
   initialScene: SceneKind;
-  figure?: FigureKind;
-  companion?: CompanionKind;
+  figure?: FigureKind | typeof NONE;
+  companion?: CompanionKind | typeof NONE;
 }) {
   useFloatingHeader();
   const still = React.useSyncExternalStore(subscribeMotion, prefersStill, () => false);
@@ -221,16 +221,16 @@ export default function WinterNight({
     live.current = { settings, paused, scene };
   }, [settings, paused, scene]);
 
-  const shownFigure = travelerFigure(settings);
-  const { companionKind } = settings;
+  const figureParam = settings.traveler ? travelerFigure(settings) : NONE;
+  const companionParam = settings.companion ? settings.companionKind : NONE;
   React.useEffect(() => {
     const query = new URLSearchParams({
       ...(scene !== "campfire" && { scene }),
-      ...(shownFigure !== travelerFigure(DEFAULT_SETTINGS) && { figure: shownFigure }),
-      ...(companionKind !== DEFAULT_SETTINGS.companionKind && { companion: companionKind }),
+      ...(figureParam !== travelerFigure(DEFAULT_SETTINGS) && { figure: figureParam }),
+      ...(companionParam !== DEFAULT_SETTINGS.companionKind && { companion: companionParam }),
     }).toString();
     window.history.replaceState(null, "", query ? `?${query}` : window.location.pathname);
-  }, [scene, shownFigure, companionKind]);
+  }, [scene, figureParam, companionParam]);
 
   React.useEffect(() => {
     const wrap = wrapRef.current;
@@ -313,8 +313,9 @@ export default function WinterNight({
       ...Object.fromEntries(SCENES.map((sc, i) => [String(i + 1), () => setScene(sc.kind)])),
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.target instanceof Element && e.target.closest("input, textarea, button, [role=slider], [role=combobox], [role=listbox]")) return;
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+      // Keys act only from the page itself, so menus, dropdowns and other controls keep their own keys.
+      if (e.target instanceof Element && e.target !== document.body) return;
       const action = actions[e.key];
       if (!action) return;
       e.preventDefault();
