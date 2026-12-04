@@ -7,6 +7,7 @@ import { bounds, cellKey, rotateCCW, rotateCW, shapeClass, shapeKey, topAnchorX,
 import { BINDING, LINEN, YARNS } from "./quilt";
 import { StitchBorder } from "./stitches";
 import { useFloatingHeader } from "@/components/shared/SlidingHeader";
+import { visuallyHidden } from "@/components/shared/visuallyHidden";
 import { QuiltCalendar } from "./calendar";
 import { MonthReveal, monthComplete, revealDue } from "./monthQuilt";
 import { DayCrowdLine } from "./statsView";
@@ -169,7 +170,6 @@ const SHARE_URL = "https://bstocksharp.dev/games/snug";
 /** How long the day waits for a signed-in player's account before opening on this device's copy. */
 const SYNC_WAIT_MS = 4000;
 const UNDO_LIMIT = 100;
-const visuallyHidden = { position: "absolute", width: 1, height: 1, overflow: "hidden", clip: "rect(0 0 0 0)", whiteSpace: "nowrap" } as const;
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const shift = (cells: readonly Cell[], s: Spot) => cells.map(([x, y]) => [x + s.x, y + s.y] as Cell);
