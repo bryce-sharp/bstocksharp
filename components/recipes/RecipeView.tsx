@@ -21,6 +21,7 @@ import { batchesOf, servingsOf, showIngredient, showShare, showTemperatures, siz
 import { sharesOf, type Share } from "@/lib/recipe-links";
 import { layoutTable } from "@/lib/recipe-table";
 import { setRecipeUnits } from "@/app/actions/recipes";
+import { visuallyHidden } from "@/components/shared/visuallyHidden";
 import CookHistory from "./CookHistory";
 import CookLogDialog, { type Cook } from "./CookLogDialog";
 import BackLink from "./BackLink";
@@ -61,7 +62,6 @@ function sharesText(line: string, shares: Share[], factor: number, units: UnitSy
 
 type Active = { kind: "step" | "ingredient"; id: string } | null;
 
-const visuallyHidden = { position: "absolute", width: "1px", height: "1px", overflow: "hidden", clip: "rect(0 0 0 0)", whiteSpace: "nowrap" } as const;
 const sectionTitle = { fontSize: 22, mb: 1 } as const;
 
 /** Tapping a line crosses it off, for keeping your place while cooking. */

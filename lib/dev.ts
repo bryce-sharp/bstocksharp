@@ -14,6 +14,7 @@ export const DEV_PAGES: DevPage[] = [
   { href: "/games/snug/lab/reveal", name: "Snug reveal lab", about: "The month's reveal, finished four ways" },
   { href: "/games/snug/lab/opening", name: "Snug opening and win lab", about: "How every board sews itself in, and ideas for the finish" },
   { href: "/games/snug/lab/themes", name: "Snug theme lab", about: "Seasonal decorations at phone and computer sizes" },
+  { href: "/games/fairway", name: "fairway.exe mockup", about: "A daily hole of golf in text characters, seen from behind the golfer" },
   { href: "/recipes/looks", name: "Recipes looks", about: "Look directions for Recipes, side by side" },
   { href: "/misc/winter/figures", name: "Winter figures", about: "Every traveler and companion drawing in the winter scenes" },
 ];

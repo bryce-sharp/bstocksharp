@@ -52,10 +52,10 @@ export default function GamesPage() {
           <CardContent>
             <Stack spacing={1}>
               <Typography variant="h5" component="h2">
-                A new game
+                fairway.exe
               </Typography>
               <Typography variant="body2" sx={{ color: "text.secondary" }}>
-                A new daily puzzle is in the works. Check back soon.
+                One hole a day, drawn in text characters, played from behind the golfer. Check back soon.
               </Typography>
             </Stack>
           </CardContent>

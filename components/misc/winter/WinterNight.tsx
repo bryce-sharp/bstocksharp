@@ -36,12 +36,11 @@ import {
   type WinterSettings,
 } from "./scene";
 import { COMPANIONS, COMPANION_KINDS, TRAVELERS, TRAVELER_KINDS, type CompanionKind, type FigureKind } from "./figures";
+import { FONT_STACK, drawCells } from "./canvas";
 
-const FONT_STACK = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
 const MAX_FPS = 30;
 const KEY_STEPS: Record<NumericSetting, number> = { speed: 0.25, wind: 0.4, snow: 0.2, fire: 0.2 };
 const DIGITS: Record<NumericSetting, number> = { speed: 2, wind: 1, snow: 1, fire: 1 };
-const CHARS = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i));
 const ACCENT = "#f0a050";
 
 const motionQuery = "(prefers-reduced-motion: reduce)";
@@ -118,22 +117,6 @@ function Picker({
   );
 }
 
-/** Colors are rounded to 5 bits a channel, so cells of nearly the same color share one fillStyle. */
-const colorKey = (r: number, g: number, b: number) => {
-  const q = (c: number) => Math.min(31, Math.max(0, (c * 32) | 0));
-  return (q(r) << 10) | (q(g) << 5) | q(b);
-};
-const cssCache = new Map<number, string>();
-function cssFor(key: number): string {
-  let css = cssCache.get(key);
-  if (!css) {
-    const c = (shift: number) => Math.round((((key >> shift) & 31) * 255) / 31);
-    css = `rgb(${c(10)},${c(5)},${c(0)})`;
-    cssCache.set(key, css);
-  }
-  return css;
-}
-
 function statusLine(def: SceneDef, s: WinterSettings, fps: number, paused: boolean): string {
   const fire = hasFire(def) ? [`${partName(def, "fire").toLowerCase()} ${s.fire.toFixed(1)}`, `glow ${s.glow ? "on" : "off"}`] : [];
   const parts = [
@@ -154,7 +137,7 @@ type View = { scene: WinterScene; figure: FigureKind; companion: CompanionKind; 
 
 function draw(ctx: CanvasRenderingContext2D, view: View, s: WinterSettings, paused: boolean, fps: number, buckets: Map<number, number[]>) {
   const { scene, cellW, cellH, width, height } = view;
-  const { cols, ch, r, g, b } = scene;
+  const { cols } = scene;
   const sceneHeight = scene.rows * cellH;
 
   const sky = ctx.createLinearGradient(0, 0, 0, sceneHeight);
@@ -173,20 +156,7 @@ function draw(ctx: CanvasRenderingContext2D, view: View, s: WinterSettings, paus
     ctx.fillRect(0, 0, width, sceneHeight);
   }
 
-  for (const list of buckets.values()) list.length = 0;
-  for (let i = 0; i < ch.length; i++) {
-    if (ch[i] === 32) continue;
-    const key = colorKey(r[i], g[i], b[i]);
-    if (key === 0) continue;
-    let list = buckets.get(key);
-    if (!list) buckets.set(key, (list = []));
-    list.push(i);
-  }
-  for (const [key, list] of buckets) {
-    if (!list.length) continue;
-    ctx.fillStyle = cssFor(key);
-    for (const i of list) ctx.fillText(CHARS[ch[i]], (i % cols) * cellW, Math.floor(i / cols) * cellH);
-  }
+  drawCells(ctx, scene, cellW, cellH, buckets);
 
   ctx.fillStyle = "#0d1016";
   ctx.fillRect(0, sceneHeight, width, height - sceneHeight);

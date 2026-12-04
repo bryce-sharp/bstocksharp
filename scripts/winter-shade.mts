@@ -30,7 +30,7 @@ export type Patch = [row: number, col: number, cell: [string, Rgb] | null];
 
 export type FigureSpec = {
   key: string;
-  group: "travelers" | "companions";
+  group: "travelers" | "companions" | "golfers";
   name: string;
   note: string;
   cols: number;
@@ -330,12 +330,15 @@ export function entry(spec: FigureSpec): { text: string; preview: string[] } {
   return { text, preview: [...art, ...(alt ? ["-- second pose --", ...alt.art] : [])] };
 }
 
-/** Puts the figure's entry into figures.ts source: in place of the entry with its key, or else at the end of its group. */
+const GROUP_OBJECTS: Record<FigureSpec["group"], string> = { travelers: "FIGURES", companions: "COMPANIONS", golfers: "GOLFERS" };
+
+/** Puts the figure's entry into a figures file's source: in place of the entry with its key, or else at the end of its group. */
 export function placeEntry(source: string, spec: FigureSpec, text: string): string {
   const existing = new RegExp(`\\n  ${spec.key}: \\{\\n[\\s\\S]*?\\n  \\},\\n`);
   if (existing.test(source)) return source.replace(existing, () => `\n${text}`);
-  const start = source.indexOf(spec.group === "travelers" ? "export const FIGURES:" : "export const COMPANIONS:");
+  const name = GROUP_OBJECTS[spec.group];
+  const start = source.indexOf(`export const ${name}:`);
   const end = source.indexOf("\n};\n", start);
-  if (start < 0 || end < 0) throw new Error(`figures.ts has no ${spec.group} object`);
+  if (start < 0 || end < 0) throw new Error(`the figures file has no ${name} object`);
   return `${source.slice(0, end + 1)}${text}${source.slice(end + 1)}`;
 }
