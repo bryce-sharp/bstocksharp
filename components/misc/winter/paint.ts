@@ -136,8 +136,11 @@ const RAMP = " .:-=+*#%@";
 const NEEDLE_CHARS = ":^^A";
 const NEEDLES: Rgb = [0.2, 0.46, 0.3];
 
-/** A tall snowy spruce shaded like an image turned into text: drooping tiers with snow on top and green needles below, sloped edges. */
-export function paintSpruce(grid: Grid, rng: Rng, bx: number, by: number, h: number, depth: number, taken?: Uint8Array) {
+export type SpruceLook = { snow: boolean; haze: Rgb };
+const WINTER_SPRUCE: SpruceLook = { snow: true, haze: HAZE };
+
+/** A tall spruce shaded like an image turned into text: drooping tiers with snow on top (unless `look` says not) and green needles below, sloped edges. */
+export function paintSpruce(grid: Grid, rng: Rng, bx: number, by: number, h: number, depth: number, taken?: Uint8Array, look = WINTER_SPRUCE) {
   const trunkRows = Math.max(1, Math.round(h * (0.07 + rng.next() * 0.05)));
   const crown = h - trunkRows;
   const tiers = clamp(Math.round(crown / (2.6 + rng.next() * 1.2)), 2, 18);
@@ -181,7 +184,7 @@ export function paintSpruce(grid: Grid, rng: Rng, bx: number, by: number, h: num
       if (!at) continue;
       const shaded = i > 0 && (inTier(i - 1, x - 0.5, y - 0.45) || inTier(i - 1, x - 1, y - 0.9)) ? 1 : 0;
       const snowDepth = clamp(spacing * snowy, 0.6, 1.3) * (0.55 + 0.9 * noise2(seed + x * 0.9, i * 3.7));
-      if (at.below < snowDepth) {
+      if (look.snow && at.below < snowDepth) {
         const b = 0.9 + 0.12 * lit - 0.15 * (at.below / snowDepth) - 0.15 * shaded;
         return { c: mix(SHADOW_SNOW, SNOW, clamp(b, 0, 1)), b };
       }
@@ -218,7 +221,7 @@ export function paintSpruce(grid: Grid, rng: Rng, bx: number, by: number, h: num
       const cover = hits / 6;
       if (cover < 0.35) continue;
       const lum = clamp((b / hits) * (0.6 + 0.4 * cover), 0, 1) ** 0.8;
-      const c = scale(mix(HAZE, scale(sum, 1 / hits), depth), (0.4 + 0.6 * depth) * (0.7 + 0.6 * lum));
+      const c = scale(mix(look.haze, scale(sum, 1 / hits), depth), (0.4 + 0.6 * depth) * (0.7 + 0.6 * lum));
       const ch =
         bark > hits / 2
           ? "|"
@@ -241,7 +244,7 @@ export function paintSpruce(grid: Grid, rng: Rng, bx: number, by: number, h: num
     if (depth > 0.3 && left <= right) {
       for (const x of [bx + left - 1, bx + right + 1]) {
         if (!grid.inside(x, top + row) || taken?.[(top + row) * grid.cols + x]) continue;
-        grid.put(x, top + row, " ", HAZE);
+        grid.put(x, top + row, " ", look.haze);
         if (taken) taken[(top + row) * grid.cols + x] = 1;
       }
     }
