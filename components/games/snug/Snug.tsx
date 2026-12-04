@@ -15,7 +15,8 @@ import { GAME, LAUNCH_DATE, clearStaleRecords, loadBest, playerStats, saveBest, 
 import { canvasFile, canvasFonts, drawResultPicture, quiltGrid } from "./share";
 import { SNUG_FONTS } from "./fonts";
 import { flushRemote, saveProgressRemote, saveRunRemote, syncSnug } from "./sync";
-import { applySoundSettings, audioRunning, holdAudio, loadSoundSettings, setGameSounds, sfx, stopMusic } from "./sounds";
+import { audioRunning, holdAudio } from "@/components/games/audio";
+import { applySoundSettings, loadSoundSettings, setGameSounds, sfx, stopMusic } from "./sounds";
 import { SoundCard } from "./soundSettings";
 import { Finishing, OPEN_MS, SETTLE_MS, SWITCH_MS, UNSEW_MS, Sewing, WIN_DELAY_MS, WIN_PULL_MS, boardSewStyle, pieceSewStyle, pullDelays, type SewDir } from "./sewing";
 import { Basket } from "./basket";
