@@ -7,7 +7,8 @@ import { useEffect, useState } from "react";
 import { BINDING } from "./quilt";
 import { Btn, FONT, INK, PanelStitches, QuiltBackdrop, SCRIPT, Slider, panelStyle } from "./parts";
 import { SNUG_FONTS } from "./fonts";
-import { DEFAULT_PICKS, MOMENTS, RECORDINGS, TRACKS, playRecording, playTune, playTurn, retune, setGameSounds, setVolumes, stopMusic, type Recording, type Track, type Tune } from "./sounds";
+import { setVolumes } from "@/components/games/audio";
+import { DEFAULT_PICKS, MOMENTS, RECORDINGS, TRACKS, playRecording, playTune, playTurn, retune, setGameSounds, stopMusic, type Recording, type Track, type Tune } from "./sounds";
 import { TuneEditor } from "./TuneEditor";
 import { SnugPlayground } from "./Snug";
 

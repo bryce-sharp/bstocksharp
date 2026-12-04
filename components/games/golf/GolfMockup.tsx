@@ -15,15 +15,20 @@ import ExpandLessIcon from "@mui/icons-material/ExpandLess";
 import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import MapOutlinedIcon from "@mui/icons-material/MapOutlined";
 import TuneIcon from "@mui/icons-material/Tune";
+import Link from "@/components/shared/AppLink";
 import { useFloatingHeader } from "@/components/shared/SlidingHeader";
 import { visuallyHidden } from "@/components/shared/visuallyHidden";
 import { todayKey } from "@/components/games/daily";
 import { FONT_STACK, drawCells } from "@/components/misc/winter/canvas";
 import { Grid, clamp, type Rgb } from "@/components/misc/winter/paint";
-import { SURFACE_NAMES, Surface, dist, generateHole, generateRange, practiceSpot, surfaceAt, toward, withSky, type Hole, type Point } from "./course";
+import { audio, audioRunning, holdAudio } from "@/components/games/audio";
+import { SURFACE_NAMES, Surface, dist, generateHole, generateRange, practiceSpot, surfaceAt, toward, withSky, type Hole, type Point, type SurfaceId } from "./course";
 import { GOLFERS, type Pose } from "./golfers";
+import { FLOOR, OVER, POWER_RATE, PURE, QUARTERS, RETURN_RATE, SWEET } from "./meter";
+import { ACCENT, Choices, INK, LINE, MUTED, PAGE } from "./ui";
 import { CLUBS, PUTTER, SAMPLE_HZ, arcOf, isChip, isPunch, plannedCarry, previewFlight, strike, suggestAim, suggestClub, type Ball, type Shot } from "./shot";
 import { TIMES, WEATHERS, describeSky, effectsOf, type Conditions } from "./sky";
+import { PICKS_KEY, loadPicks, playPick, startPick, type Hold, type Picks } from "./sounds";
 import {
   AIM,
   INTRO_MS,
@@ -52,19 +57,10 @@ import {
 /** Frames a second; the meter runs faster so the cursor on screen trails the real one by less. */
 const MAX_FPS = 30;
 const METER_FPS = 60;
-/** The meter runs from FLOOR to OVER: 0 is the impact line, 1 a full swing, past 1 an overswing. */
-const OVER = 1.1;
-const FLOOR = -0.14;
-const POWER_RATE = 0.95;
-const RETURN_RATE = 1.6;
-/** How far from the impact line a press can stop before the miss is as big as it gets; inside PURE it is no miss at all. */
-const SWEET = 0.16;
-const PURE = 0.02;
 const RESULT_MS = 1700;
 const NOTICE_MS = 1800;
 /** Rows of text under the picture; a narrow screen gives the swing meter a row of its own and puts the prompt under it. */
 const hudRows = (cols: number) => (cols < 80 ? 4 : 3);
-const ACCENT = "#9be27a";
 
 const HUD: Rgb = [0.85, 0.9, 0.95];
 const DIM: Rgb = [0.45, 0.5, 0.56];
@@ -103,6 +99,8 @@ type Game = {
   /** A short line in place of the swing prompt, shown until `noticeUntil`. */
   notice: string;
   noticeUntil: number;
+  /** The last swing stopped inside the pure window. */
+  pure: boolean;
 };
 
 function startBall(hole: Hole, mode: Mode): Ball {
@@ -117,7 +115,7 @@ function newGame(hole: Hole, mode: Mode, intro = mode === "hole"): Game {
   const club = suggestClub(hole, ball);
   const aim = suggestAim(hole, ball, club);
   const phase: Phase = intro ? "intro" : "aim";
-  return { hole, mode, ball, strokes: 0, aim, club, phase, phaseAt: 0, power: 0, shot: null, note: "", message: "", history: [], notice: "", noticeUntil: 0 };
+  return { hole, mode, ball, strokes: 0, aim, club, phase, phaseAt: 0, power: 0, shot: null, note: "", message: "", history: [], notice: "", noticeUntil: 0, pure: false };
 }
 
 function meterAt(g: Game, now: number): number {
@@ -141,6 +139,7 @@ const toPinText = (g: Game) => {
 /** Swings with the meter stopped at `at`: above the impact line is early and slices, below it is late and hooks. */
 function swing(g: Game, at: number, now: number) {
   const pure = Math.abs(at) < PURE;
+  g.pure = pure;
   const a = pure ? 0 : clamp(at / SWEET, -1, 1);
   g.shot = strike(g.hole, g.ball, g.aim, g.club, g.power, a);
   g.strokes += 1;
@@ -253,8 +252,78 @@ function poseOf(g: Game, now: number): Pose {
 
 const shotIndex = (g: Game, now: number) => Math.floor(((now - g.phaseAt) / 1000) * SAMPLE_HZ);
 
-/** The meter's four quarter marks, as the distance each one carries; the aim line, the map and the meter all number them 1 to 4. */
-const QUARTERS = [0.25, 0.5, 0.75, 1];
+/** The sounds following a game: its running meter and background, and the last flight sample they have played. */
+type Ears = { game: Game | null; meter: Hold | null; air: Hold | null; sky: string; heard: number };
+
+const LANDINGS: Record<SurfaceId, string> = {
+  [Surface.Trees]: "rough",
+  [Surface.Rough]: "rough",
+  [Surface.Fairway]: "fairway",
+  [Surface.Tee]: "fairway",
+  [Surface.Fringe]: "green",
+  [Surface.Green]: "green",
+  [Surface.Sand]: "sand",
+  [Surface.Water]: "water",
+};
+
+const contactOf = (g: Game) =>
+  g.club === PUTTER ? "putt" : g.ball.lie === Surface.Sand ? "sand" : isChip(g.hole, g.ball, g.club) ? "chip" : g.pure ? "pure" : "miss";
+
+function scoreOf(strokes: number, par: number): string {
+  const over = strokes - par;
+  return strokes === 1 || over <= -2 ? "eagle" : over === -1 ? "birdie" : over === 0 ? "par" : over === 1 ? "bogey" : "double";
+}
+
+/** Plays what changed since the phase was `before`: the meters start and stop with their phases, and a shot sounds its tree, landing and roll as the ball reaches them. */
+function hear(g: Game, before: Phase, now: number, picks: Picks, ears: Ears) {
+  if (ears.game !== g) {
+    ears.meter?.stop();
+    Object.assign(ears, { game: g, meter: null, heard: -1 });
+  }
+  if (g.phase !== before) {
+    ears.meter?.stop();
+    ears.meter = null;
+    if (g.phase === "power") ears.meter = startPick(picks, "power", "full");
+    else if (g.phase === "accuracy") ears.meter = startPick(picks, "accuracy", "pure");
+    else if (g.phase === "aim" && before === "power") playPick(picks, "practice", "swing");
+    else if (g.phase === "flight" && g.shot) {
+      playPick(picks, "contact", contactOf(g));
+      ears.heard = 0;
+      const { landedAt, samples } = g.shot;
+      if (landedAt > 0) playPick(picks, "flight", "drive", landedAt / SAMPLE_HZ);
+      else playPick(picks, "roll", "green", samples.length / SAMPLE_HZ);
+    }
+    if (before === "flight" && g.shot?.holed) playPick(picks, "cup", "in");
+    if (g.phase === "holed" && g.mode === "hole") window.setTimeout(() => playPick(picks, "result", scoreOf(g.strokes, g.hole.par)), 700);
+  }
+  if (g.phase === "power" || g.phase === "accuracy") ears.meter?.set(meterAt(g, now));
+  if (g.phase !== "flight" || !g.shot) return;
+  const { tree, landedAt, samples } = g.shot;
+  const upTo = Math.min(shotIndex(g, now), samples.length - 1);
+  for (let i = ears.heard + 1; i <= upTo; i++) {
+    if (i === tree) playPick(picks, "tree", "hit");
+    if (i !== landedAt || !landedAt) continue;
+    const where = LANDINGS[surfaceAt(g.hole, samples[i].x, samples[i].y)];
+    playPick(picks, "land", where);
+    const rolling = (samples.length - 1 - landedAt) / SAMPLE_HZ;
+    if (rolling > 0.3 && (where === "fairway" || where === "green")) playPick(picks, "roll", where, rolling);
+  }
+  ears.heard = Math.max(ears.heard, upTo);
+}
+
+/** Keeps the background on the hole's sky, restarting it when the sky changes, with the wind coming from its side of the shot. */
+function hearSky(g: Game, picks: Picks, ears: Ears) {
+  const wind = windOf(g);
+  const sky = `${g.hole.sky.time}-${g.hole.sky.weather}`;
+  if (ears.sky !== `${sky}|${wind.speed}`) {
+    ears.air?.stop();
+    ears.air = startPick(picks, "background", sky, wind.speed);
+    ears.sky = `${sky}|${wind.speed}`;
+  }
+  ears.air?.set(wind.across);
+}
+
+/** The quarter marks as the distance each one carries. */
 const marksOf = (g: Game) => QUARTERS.map((power) => plannedCarry(g.hole, g.ball, g.club, power));
 
 /** The quarter marks the map must fit: those short of the pin and the first one past it, so a chip's map stays on the green. */
@@ -274,13 +343,20 @@ const cameraFor = (g: Game, cam: ViewSettings): ViewSettings =>
   g.club === PUTTER ? { ...cam, back: clamp(plannedCarry(g.hole, g.ball, PUTTER, 1) * 1.8, 8, cam.back) } : cam;
 
 /** The wind in words, measured against the shot: helping or against it, and which way it pushes the ball. */
-function windText(g: Game, short: boolean): string {
+/** The wind in miles an hour, and how much of it blows along the shot and across it (left to right is positive), each from -1 to 1. */
+function windOf(g: Game): { speed: number; along: number; across: number } {
   const { x, y } = g.hole.wind;
-  const speed = Math.round(Math.hypot(x, y));
-  if (!speed) return "NO WIND";
+  const speed = Math.hypot(x, y);
+  if (!speed) return { speed, along: 0, across: 0 };
   const d = toward(g.aim);
-  const along = (x * d.x + y * d.y) / Math.hypot(x, y);
-  const across = (x * d.y - y * d.x) / Math.hypot(x, y);
+  return { speed, along: (x * d.x + y * d.y) / speed, across: (x * d.y - y * d.x) / speed };
+}
+
+function windText(g: Game, short: boolean): string {
+  const wind = windOf(g);
+  const speed = Math.round(wind.speed);
+  if (!speed) return "NO WIND";
+  const { along, across } = wind;
   const words = [
     ...(Math.abs(along) > 0.38 ? [along > 0 ? (short ? "HELPS" : "HELPING") : "AGAINST"] : []),
     ...(Math.abs(across) > 0.38 ? [across > 0 ? (short ? "L TO R" : "LEFT TO RIGHT") : short ? "R TO L" : "RIGHT TO LEFT"] : []),
@@ -452,7 +528,7 @@ type Rect = { x: number; y: number; w: number; h: number };
 function draw(ctx: CanvasRenderingContext2D, screen: Screen, frame: Grid, boxes: Rect[], buckets: Map<number, number[]>) {
   const { width, height, cellW, cellH, rows } = screen;
   const top = rows - hudRows(screen.cols);
-  ctx.fillStyle = "#05080b";
+  ctx.fillStyle = PAGE;
   ctx.fillRect(0, 0, width, height);
   ctx.fillStyle = "#020304";
   ctx.fillRect(0, top * cellH, width, height - top * cellH);
@@ -489,25 +565,6 @@ function startSky(): Partial<Conditions> {
 }
 
 /** A row of buttons that picks one of `items`; the picked one is filled. */
-function Choices<T extends string>({ items, value, onPick }: { items: readonly { value: T; label: string }[]; value: T; onPick: (v: T) => void }) {
-  return (
-    <Stack direction="row" sx={{ gap: 0.5, flexWrap: "wrap" }}>
-      {items.map((item) => (
-        <Button
-          key={item.value}
-          size="small"
-          variant={item.value === value ? "contained" : "outlined"}
-          aria-pressed={item.value === value}
-          onClick={() => onPick(item.value)}
-          sx={item.value === value ? { bgcolor: ACCENT, color: "#05080b", minWidth: 0 } : { color: ACCENT, borderColor: "#2a3142", minWidth: 0 }}
-        >
-          {item.label}
-        </Button>
-      ))}
-    </Stack>
-  );
-}
-
 const labelled = <T extends string>(items: readonly T[]) => items.map((value) => ({ value, label: value[0].toUpperCase() + value.slice(1) }));
 
 /** A first playable look at the golf game: one hole, seen from behind the golfer, with a map of the hole. */
@@ -519,6 +576,7 @@ export default function GolfMockup() {
   const [panelOpen, setPanelOpen] = React.useState(false);
   const [fullMap, setFullMap] = React.useState(false);
   const [skyPick, setSkyPick] = React.useState<Partial<Conditions>>(startSky);
+  const [soundOn, setSoundOn] = React.useState(true);
   const hole = React.useMemo(() => {
     const base = mode === "range" ? generateRange() : generateHole(seed);
     return mode === "range" || !Object.keys(skyPick).length ? base : withSky(base, { ...base.sky, ...skyPick });
@@ -528,6 +586,9 @@ export default function GolfMockup() {
   const wrapRef = React.useRef<HTMLDivElement>(null);
   const statusRef = React.useRef<HTMLDivElement>(null);
   const canvasRef = React.useRef<HTMLCanvasElement>(null);
+  /** The sound lab's picks once sound may play, or null while it is off or waiting for the first tap or key. */
+  const picks = React.useRef<Picks | null>(null);
+  const ears = React.useRef<Ears>({ game: null, meter: null, air: null, sky: "", heard: -1 });
   const touch = React.useSyncExternalStore(
     () => () => {},
     () => window.matchMedia("(pointer: coarse)").matches,
@@ -537,6 +598,45 @@ export default function GolfMockup() {
   React.useEffect(() => {
     live.current = { settings, fullMap };
   }, [settings, fullMap]);
+
+  React.useEffect(() => {
+    if (!soundOn) return;
+    const heard = ears.current;
+    const silence = () => {
+      heard.meter?.stop();
+      heard.air?.stop();
+      Object.assign(heard, { meter: null, air: null, sky: "" });
+    };
+    // Browsers allow sound only after a tap or a key press, so it starts on the first one.
+    const start = () => {
+      audio();
+      picks.current = loadPicks();
+      window.removeEventListener("pointerdown", start, true);
+      window.removeEventListener("keydown", start, true);
+    };
+    if (audioRunning()) start();
+    else {
+      window.addEventListener("pointerdown", start, true);
+      window.addEventListener("keydown", start, true);
+    }
+    // New picks in the lab, in another tab, apply here at once.
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== PICKS_KEY || !picks.current) return;
+      picks.current = loadPicks();
+      silence();
+    };
+    const onVisibility = () => holdAudio(document.hidden);
+    window.addEventListener("storage", onStorage);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("pointerdown", start, true);
+      window.removeEventListener("keydown", start, true);
+      window.removeEventListener("storage", onStorage);
+      document.removeEventListener("visibilitychange", onVisibility);
+      picks.current = null;
+      silence();
+    };
+  }, [soundOn]);
 
   React.useEffect(() => {
     // Trying another time or weather keeps the round going: same seed and mode means the same hole under a new sky.
@@ -591,7 +691,12 @@ export default function GolfMockup() {
       const fps = g?.phase === "power" || g?.phase === "accuracy" ? METER_FPS : MAX_FPS;
       if (!screen || !frame || !g || now - last < 1000 / fps - 2) return;
       last = now;
+      const before = g.phase;
       tick(g, now);
+      if (picks.current) {
+        hear(g, before, now, picks.current, ears.current);
+        hearSky(g, picks.current, ears.current);
+      }
       const line = spoken(g);
       if (line && statusRef.current && statusRef.current.textContent !== line) statusRef.current.textContent = line;
       const { fullMap: full } = live.current;
@@ -660,17 +765,31 @@ export default function GolfMockup() {
     };
   }, [touch]);
 
-  const aimBy = React.useCallback((dir: 1 | -1, big = false) => {
-    const g = game.current;
-    if (g?.phase !== "aim") return;
-    const step = ((g.club === PUTTER ? 0.25 : 1) * (big ? 5 : 1) * Math.PI) / 180;
-    g.aim += dir * step;
-  }, []);
-  const clubBy = React.useCallback((dir: 1 | -1) => {
-    const g = game.current;
-    if (g?.phase !== "aim") return;
-    g.club = clamp(g.club + dir, 0, PUTTER);
-  }, []);
+  const sound = React.useCallback((id: string, c: string) => picks.current && playPick(picks.current, id, c), []);
+  const aimBy = React.useCallback(
+    (dir: 1 | -1, big = false) => {
+      const g = game.current;
+      if (g?.phase !== "aim") return;
+      const step = ((g.club === PUTTER ? 0.25 : 1) * (big ? 5 : 1) * Math.PI) / 180;
+      g.aim += dir * step;
+      sound("aim", "step");
+    },
+    [sound],
+  );
+  const clubBy = React.useCallback(
+    (dir: 1 | -1) => {
+      const g = game.current;
+      const club = g ? clamp(g.club + dir, 0, PUTTER) : 0;
+      if (g?.phase !== "aim" || club === g.club) return;
+      g.club = club;
+      sound("club", dir < 0 ? "longer" : "shorter");
+    },
+    [sound],
+  );
+  const toggleMap = React.useCallback(() => {
+    sound("ui", "click");
+    setFullMap((v) => !v);
+  }, [sound]);
   const newHole = React.useCallback(() => setSeed(Math.random().toString(36).slice(2, 8)), []);
   const restart = React.useCallback(() => {
     game.current = newGame(hole, mode, false);
@@ -680,7 +799,13 @@ export default function GolfMockup() {
     else setMode("hole");
   }, [hole, mode]);
   // The event's own time stamp, so a busy frame on a big screen never makes a press count late.
-  const swingNow = React.useCallback((at: number) => game.current && press(game.current, at), []);
+  const swingNow = React.useCallback((at: number) => {
+    const g = game.current;
+    if (!g) return;
+    const before = g.phase;
+    press(g, at);
+    if (picks.current) hear(g, before, at, picks.current, ears.current);
+  }, []);
 
   React.useEffect(() => {
     const actions: Record<string, (e: KeyboardEvent) => void> = {
@@ -690,7 +815,8 @@ export default function GolfMockup() {
       ArrowRight: (e) => aimBy(1, e.shiftKey),
       ArrowUp: () => clubBy(-1),
       ArrowDown: () => clubBy(1),
-      m: () => setFullMap((v) => !v),
+      m: toggleMap,
+      s: () => setSoundOn((v) => !v),
       n: newHole,
       t: () => setSeed(todayKey()),
       r: restart,
@@ -709,7 +835,7 @@ export default function GolfMockup() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [aimBy, clubBy, newHole, restart, replayIntro, swingNow]);
+  }, [aimBy, clubBy, newHole, restart, replayIntro, swingNow, toggleMap]);
 
   const repeat = React.useRef<number | null>(null);
   const hold = (act: () => void) => ({
@@ -726,9 +852,9 @@ export default function GolfMockup() {
 
   // Buttons never take focus, so space keeps swinging after a click.
   const keepFocus = { onMouseDown: (e: React.MouseEvent) => e.preventDefault() };
-  const controlSx = { color: "#d8deea", border: "1px solid #2a3142", borderRadius: 1, minWidth: 44, height: 40, fontFamily: FONT_STACK };
+  const controlSx = { color: INK, border: `1px solid ${LINE}`, borderRadius: 1, minWidth: 44, height: 40, fontFamily: FONT_STACK };
   return (
-    <Box sx={{ display: "flex", flexDirection: "column", height: "100dvh", bgcolor: "#05080b", color: "#d8deea", overflow: "hidden" }}>
+    <Box sx={{ display: "flex", flexDirection: "column", height: "100dvh", bgcolor: PAGE, color: INK, overflow: "hidden" }}>
       <Box ref={wrapRef} sx={{ position: "relative", flex: 1, minHeight: 0 }}>
         <canvas
           ref={canvasRef}
@@ -741,7 +867,7 @@ export default function GolfMockup() {
         <IconButton
           aria-label="Mockup settings"
           onClick={() => setPanelOpen((v) => !v)}
-          sx={{ position: "absolute", left: 6, top: 22, color: "#9aa3b5", bgcolor: "rgba(5,8,11,0.6)" }}
+          sx={{ position: "absolute", left: 6, top: 22, color: MUTED, bgcolor: "rgba(5,8,11,0.6)" }}
         >
           <TuneIcon fontSize="small" />
         </IconButton>
@@ -758,8 +884,8 @@ export default function GolfMockup() {
               overflowY: "auto",
               p: 2,
               bgcolor: "rgba(10,12,18,0.94)",
-              color: "#d8deea",
-              border: "1px solid #2a3142",
+              color: INK,
+              border: `1px solid ${LINE}`,
             }}
           >
             <Stack spacing={1.5}>
@@ -771,16 +897,16 @@ export default function GolfMockup() {
                   <CloseIcon fontSize="small" />
                 </IconButton>
               </Stack>
-              <Choices items={MODES.map((m) => ({ value: m.mode, label: m.label }))} value={mode} onPick={setMode} />
-              <Typography variant="caption" sx={{ fontFamily: FONT_STACK, color: "#9aa3b5" }}>
+              <Choices label="Mode" items={MODES.map((m) => ({ value: m.mode, label: m.label }))} value={mode} onPick={setMode} />
+              <Typography variant="caption" sx={{ fontFamily: FONT_STACK, color: MUTED }}>
                 {mode === "range"
                   ? "Driving range, 320 yd, no wind"
                   : `Hole ${seed}: par ${hole.par}, ${hole.length} yd, ${hole.style.toLowerCase()}; ${describeSky(hole.sky).toLowerCase()}`}
               </Typography>
               {mode !== "range" ? (
                 <>
-                  <Choices items={labelled(TIMES)} value={hole.sky.time} onPick={(time) => setSkyPick((p) => ({ ...p, time }))} />
-                  <Choices items={labelled(WEATHERS)} value={hole.sky.weather} onPick={(weather) => setSkyPick((p) => ({ ...p, weather }))} />
+                  <Choices label="Time of day" items={labelled(TIMES)} value={hole.sky.time} onPick={(time) => setSkyPick((p) => ({ ...p, time }))} />
+                  <Choices label="Weather" items={labelled(WEATHERS)} value={hole.sky.weather} onPick={(weather) => setSkyPick((p) => ({ ...p, weather }))} />
                   {Object.keys(skyPick).length ? (
                     <Button size="small" variant="text" onClick={() => setSkyPick({})} sx={{ color: ACCENT, alignSelf: "flex-start" }}>
                       Back to the day&apos;s own sky
@@ -788,6 +914,20 @@ export default function GolfMockup() {
                   ) : null}
                 </>
               ) : null}
+              <Stack direction="row" sx={{ gap: 1, alignItems: "center", flexWrap: "wrap" }}>
+                <Choices
+                  label="Sound"
+                  items={[
+                    { value: "on", label: "Sound on" },
+                    { value: "off", label: "Sound off" },
+                  ]}
+                  value={soundOn ? "on" : "off"}
+                  onPick={(v) => setSoundOn(v === "on")}
+                />
+                <Button size="small" variant="text" component={Link} href="/games/fairway/lab/sounds" sx={{ color: ACCENT }}>
+                  Sound lab
+                </Button>
+              </Stack>
               {(
                 [
                   ["fov", "Field of view", (v: number) => `${v} deg`],
@@ -812,22 +952,22 @@ export default function GolfMockup() {
                 </Box>
               ))}
               <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap" }}>
-                <Button size="small" variant="outlined" onClick={newHole} sx={{ color: ACCENT, borderColor: "#2a3142" }}>
+                <Button size="small" variant="outlined" onClick={newHole} sx={{ color: ACCENT, borderColor: LINE }}>
                   New hole
                 </Button>
-                <Button size="small" variant="outlined" onClick={() => setSeed(todayKey())} sx={{ color: ACCENT, borderColor: "#2a3142" }}>
+                <Button size="small" variant="outlined" onClick={() => setSeed(todayKey())} sx={{ color: ACCENT, borderColor: LINE }}>
                   Today
                 </Button>
-                <Button size="small" variant="outlined" onClick={() => setSettings(DEFAULT_VIEW)} sx={{ color: ACCENT, borderColor: "#2a3142" }}>
+                <Button size="small" variant="outlined" onClick={() => setSettings(DEFAULT_VIEW)} sx={{ color: ACCENT, borderColor: LINE }}>
                   Reset view
                 </Button>
-                <Button size="small" variant="outlined" onClick={replayIntro} sx={{ color: ACCENT, borderColor: "#2a3142" }}>
+                <Button size="small" variant="outlined" onClick={replayIntro} sx={{ color: ACCENT, borderColor: LINE }}>
                   Play intro
                 </Button>
               </Stack>
-              <Typography variant="caption" sx={{ fontFamily: FONT_STACK, color: "#9aa3b5" }}>
-                Keys: space or tap three times (start, power, accuracy), left and right aim (shift for big steps), up and down club, m map, r
-                restart, n new hole, t today, i intro, h this panel.
+              <Typography variant="caption" sx={{ fontFamily: FONT_STACK, color: MUTED }}>
+                Keys: space or tap three times (start, power, accuracy), left and right aim (shift for big steps), up and down club, m map, s sound,
+                r restart, n new hole, t today, i intro, h this panel. Sound starts with your first key or tap.
               </Typography>
             </Stack>
           </Paper>
@@ -846,10 +986,10 @@ export default function GolfMockup() {
         <Button aria-label="Shorter club" {...keepFocus} onClick={() => clubBy(1)} sx={controlSx}>
           <ExpandMoreIcon />
         </Button>
-        <Button aria-label="Map" {...keepFocus} aria-pressed={fullMap} onClick={() => setFullMap((v) => !v)} sx={{ ...controlSx, color: fullMap ? ACCENT : controlSx.color }}>
+        <Button aria-label="Map" {...keepFocus} aria-pressed={fullMap} onClick={toggleMap} sx={{ ...controlSx, color: fullMap ? ACCENT : controlSx.color }}>
           <MapOutlinedIcon />
         </Button>
-        <Button {...keepFocus} onPointerDown={(e) => swingNow(e.timeStamp)} {...onKeys((e) => swingNow(e.timeStamp), false)} sx={{ ...controlSx, px: 3, color: "#05080b", bgcolor: ACCENT, "&:hover": { bgcolor: ACCENT } }}>
+        <Button {...keepFocus} onPointerDown={(e) => swingNow(e.timeStamp)} {...onKeys((e) => swingNow(e.timeStamp), false)} sx={{ ...controlSx, px: 3, color: PAGE, bgcolor: ACCENT, "&:hover": { bgcolor: ACCENT } }}>
           Swing
         </Button>
       </Stack>
