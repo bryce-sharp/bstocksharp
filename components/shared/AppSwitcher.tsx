@@ -12,11 +12,10 @@ import Box from "@mui/material/Box";
 import KeyboardArrowDownIcon from "@mui/icons-material/KeyboardArrowDown";
 import AppsIcon from "@mui/icons-material/Apps";
 import BuildOutlinedIcon from "@mui/icons-material/BuildOutlined";
-import Typography from "@mui/material/Typography";
 import CheckIcon from "@mui/icons-material/Check";
 import { useRouter } from "next/navigation";
 import { getApp, visibleApps } from "@/lib/apps";
-import { DEV_PAGES, isDevSite } from "@/lib/dev";
+import { DEV_PAGE_COUNT, isDevSite } from "@/lib/dev";
 import { switchBookAction } from "@/app/actions/books";
 
 /** The viewer's money books, listed under Finance; `activeId` is the one this device works in. */
@@ -147,21 +146,16 @@ export default function AppSwitcher({
               </MenuItem>,
             ]
           : null}
-        {/* Dev pages (lib/dev) exist only on your own machine, so only there are they listed. */}
+        {/* Dev pages (lib/dev) exist only on your own machine, so only there does the menu link to their list. */}
         {isDevSite
           ? [
               <Divider key="dev-divider" />,
-              <Typography key="dev-title" variant="overline" sx={{ color: "text.secondary", px: 2, display: "block" }}>
-                Dev pages · localhost
-              </Typography>,
-              ...DEV_PAGES.map((d) => (
-                <MenuItem key={d.href} component={Link} href={d.href} onClick={close} dense>
-                  <ListItemIcon>
-                    <BuildOutlinedIcon fontSize="small" />
-                  </ListItemIcon>
-                  <ListItemText secondary={d.about}>{d.name}</ListItemText>
-                </MenuItem>
-              )),
+              <MenuItem key="dev" component={Link} href="/dev" onClick={close} selected={current === "dev"} dense>
+                <ListItemIcon>
+                  <BuildOutlinedIcon fontSize="small" />
+                </ListItemIcon>
+                <ListItemText secondary={`${DEV_PAGE_COUNT} labs, art sheets and mockups · localhost`}>Dev pages</ListItemText>
+              </MenuItem>,
             ]
           : null}
       </Menu>
