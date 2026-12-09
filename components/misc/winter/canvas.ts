@@ -2,7 +2,12 @@
 
 export const FONT_STACK = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
 
-const CHARS = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i));
+/** Arrows in eight directions, from right and turning counterclockwise; cells hold them as the codes 128 to 135, past plain ASCII. */
+const ARROWS = ["→", "↗", "↑", "↖", "←", "↙", "↓", "↘"];
+const CHARS = [...Array.from({ length: 128 }, (_, i) => String.fromCharCode(i)), ...ARROWS];
+
+/** The cell character for an arrow `k` eighths of a turn counterclockwise from right. */
+export const arrowCell = (k: number) => String.fromCharCode(128 + (((k % 8) + 8) % 8));
 
 /** Colors are rounded to 5 bits a channel, so cells of nearly the same color share one fillStyle. */
 const colorKey = (r: number, g: number, b: number) => {

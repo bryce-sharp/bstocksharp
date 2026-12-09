@@ -1,27 +1,26 @@
 import { makeRng } from "@/components/games/daily";
+import { arrowCell } from "@/components/misc/winter/canvas";
 import { CELL_ASPECT, Grid, SPACE, clamp, mix, noise1, noise2, paintSpruce, scale, type Rgb, type SpruceLook } from "@/components/misc/winter/paint";
 import { figureCells, type FigureCell, type FigureDef } from "@/components/misc/winter/figures";
-import { Surface, dist, groundAt, heading, nearest, pointAlong, toward, treeReach, underTree, type Hole, type Point, type SurfaceId } from "./course";
+import { Surface, dist, groundAt, heading, heightAt, inBlob, nearest, pointAlong, slopeAt, toward, treeReach, underTree, type Contour, type Hole, type Point, type SurfaceId } from "./course";
 import { BALL_CELL } from "./golfers";
-import { SAMPLE_HZ, type Sample } from "./shot";
+import { PUTTER, SAMPLE_HZ, plannedCarry, quarterCarries, shotReach, type Ball, type Sample } from "./shot";
 import { lightOf, type Light, type Weather } from "./sky";
 
 // The hole drawn in text cells: behind the golfer, with real perspective, and from above as a map.
 
-/** `horizon` is the sky line's share of the height, `curve` bends far ground up so it gets more rows, and `map` is the map's share of the width. */
-export type ViewSettings = { fov: number; back: number; horizon: number; curve: number; map: number };
-export const DEFAULT_VIEW: ViewSettings = { fov: 30, back: 45, horizon: 0.2, curve: 0.5, map: 0.2 };
-export const VIEW_LIMITS: Record<keyof ViewSettings, { min: number; max: number; step: number }> = {
-  fov: { min: 15, max: 90, step: 1 },
-  back: { min: 3, max: 120, step: 1 },
-  horizon: { min: 0.05, max: 0.5, step: 0.01 },
-  curve: { min: 0, max: 3, step: 0.1 },
-  map: { min: 0.12, max: 0.5, step: 0.01 },
-};
+/** The camera, tuned by eye in the mockup: `fov` is the field of view in degrees, `back` the yards from the camera to the ball, `horizon` the sky line's share of the height, and `curve` how much far ground bends up so it gets more rows. */
+const VIEW = { fov: 30, back: 45, horizon: 0.2, curve: 0.5 };
+/** A laptop screen is about this many text columns per row; `fov` spans that width, so a narrow phone shows the middle of the same view, with the world and the golfer in the same proportion. */
+const WIDE = 1.9;
+const focalFor = (cols: number, rows: number) => (Math.max(cols, rows * WIDE) * CELL_ASPECT) / 2 / Math.tan((VIEW.fov * Math.PI) / 360);
+
 /** Where the ball sits on screen, as a share of the height. */
 const BALL_ROW = 0.86;
 /** Ground this far past the end of the hole still shows; beyond it is sky. */
 const PAST_HOLE = 110;
+/** A putt's view shows only this far past the hole, so the green fills the screen. */
+const PUTT_PAST = 20;
 
 type Vec3 = [number, number, number];
 export type Camera = {
@@ -45,13 +44,18 @@ export type Camera = {
   rows: number;
 };
 
-/** A camera behind the ball along `aim`, placed so the ball sits low and the far edge (`reach` yd out, or the hole's end) meets the sky line. */
-export function makeCamera(hole: Hole, ball: Point, aim: number, reach: number, cols: number, rows: number, s: ViewSettings): Camera {
-  const focal = (cols * CELL_ASPECT) / 2 / Math.tan((s.fov * Math.PI) / 360);
+/** A camera behind the ball along `aim`, placed so the ball sits low and the far edge (as far as `club` reaches, or the hole's end, plus a margin) meets the sky line. */
+export function makeCamera(hole: Hole, ball: Ball, aim: number, club: number, cols: number, rows: number): Camera {
+  const putt = club === PUTTER;
+  // A putt is short, so the camera comes in close enough to spread its marks over the green.
+  const s = putt ? { ...VIEW, back: clamp(plannedCarry(hole, ball, PUTTER, 1) * 1.8, 8, VIEW.back) } : VIEW;
+  const past = putt ? PUTT_PAST : PAST_HOLE;
+  const reach = shotReach(hole, ball, club);
+  const focal = focalFor(cols, rows);
   const cy = rows / 2;
   const bend = s.curve / 1000;
   const d = toward(aim);
-  const range = s.back + PAST_HOLE + clamp(Math.max(...hole.path.map((p) => (p.x - ball.x) * d.x + (p.y - ball.y) * d.y)), 0, reach);
+  const range = s.back + past + clamp(Math.max(...hole.path.map((p) => (p.x - ball.x) * d.x + (p.y - ball.y) * d.y)), 0, reach);
   const below = (h: number, at: number) => Math.atan((h - bend * at * at) / at);
   const spread = Math.atan((rows * BALL_ROW - cy) / focal) - Math.atan((rows * s.horizon - cy) / focal);
   const spreadAt = (h: number) => below(h, s.back) - below(h, range);
@@ -73,17 +77,17 @@ export function makeCamera(hole: Hole, ball: Point, aim: number, reach: number, 
   const height = lo;
   const pitch = below(height, s.back) - Math.atan((rows * BALL_ROW - cy) / focal);
   const eye: Vec3 = [ball.x - d.x * s.back, ball.y - d.y * s.back, height];
-  return cameraAt(eye, aim, pitch, { cull: { ball, aim }, range, horizon: rows * s.horizon }, cols, rows, s);
+  return cameraAt(eye, aim, pitch, { cull: { ball, aim }, range, horizon: rows * s.horizon }, cols, rows);
 }
 
 /** A camera at `eye` facing `yaw` and tilted down by `pitch`; `horizon` is the first row that can show ground. */
-function cameraAt(eye: Vec3, yaw: number, pitch: number, o: Pick<Camera, "cull" | "range" | "horizon">, cols: number, rows: number, s: ViewSettings): Camera {
-  const focal = (cols * CELL_ASPECT) / 2 / Math.tan((s.fov * Math.PI) / 360);
+function cameraAt(eye: Vec3, yaw: number, pitch: number, o: Pick<Camera, "cull" | "range" | "horizon">, cols: number, rows: number): Camera {
+  const focal = focalFor(cols, rows);
   const d = toward(yaw);
   const f: Vec3 = [d.x * Math.cos(pitch), d.y * Math.cos(pitch), -Math.sin(pitch)];
   const r: Vec3 = [d.y, -d.x, 0];
   const u: Vec3 = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
-  return { eye, f, r, u, focal, cx: cols / 2, cy: rows / 2, horizon: o.horizon, yaw, bend: s.curve / 1000, range: o.range, cull: o.cull, cols, rows };
+  return { eye, f, r, u, focal, cx: cols / 2, cy: rows / 2, horizon: o.horizon, yaw, bend: VIEW.curve / 1000, range: o.range, cull: o.cull, cols, rows };
 }
 
 /** How long the opening flyover lasts, and when its parts end: circling the green, then flying back up the hole; the drop onto the golfer follows. */
@@ -107,11 +111,11 @@ function alongHole(hole: Hole, a: Point, sa: number, b: Point, sb: number, u: nu
 }
 
 /** The flyover at `t` (0 to 1): it circles the green, flies back as its gaze slides down the fairway, then drops onto `play`, leaving out its trees. */
-export function introCamera(hole: Hole, play: Camera, t: number, s: ViewSettings): Camera {
+export function introCamera(hole: Hole, play: Camera, t: number): Camera {
   const { cols, rows, cull } = play;
   // Far enough that no tree ever crosses the far edge while the camera flies over the hole.
-  const range = hole.length + s.back + TOP.back + 2 * PAST_HOLE;
-  const bend = s.curve / 1000;
+  const range = hole.length + VIEW.back + TOP.back + 2 * PAST_HOLE;
+  const bend = VIEW.curve / 1000;
   const approach = heading(hole.pin, pointAlong(hole, hole.length - 60));
   const orbitEye = (angle: number): Vec3 => [hole.pin.x + Math.sin(angle) * ORBIT.out, hole.pin.y + Math.cos(angle) * ORBIT.out, ORBIT.up];
   const ahead = toward(play.yaw);
@@ -120,7 +124,7 @@ export function introCamera(hole: Hole, play: Camera, t: number, s: ViewSettings
   const far = play.range + TOP.back - 40;
   const tilt = clamp(Math.atan2(TOP.up - bend * far * far, far) + Math.atan(play.cy / play.focal), TOP.pitch, TOP.steepest);
   // Where even the steepest tilt shows ground past that edge, the drop's far edge starts at the farthest ground in view and closes in.
-  const first = cameraAt(top, play.yaw, tilt, { cull, range: Infinity, horizon: 0 }, cols, rows, s);
+  const first = cameraAt(top, play.yaw, tilt, { cull, range: Infinity, horizon: 0 }, cols, rows);
   const extra = Math.max(0, Math.min(range, Math.max(groundDistance(first, 0, 0), groundDistance(first, cols / 2, 0))) - play.range - TOP.back);
   // The ground the drop's first view looks at, where its tilt meets the bent ground straight ahead.
   const tan = Math.tan(tilt);
@@ -128,7 +132,7 @@ export function introCamera(hole: Hole, play: Camera, t: number, s: ViewSettings
   const landing = { x: top[0] + ahead.x * reach, y: top[1] + ahead.y * reach };
   const facing = (eye: Vec3, at: Point) => {
     const d = Math.hypot(at.x - eye[0], at.y - eye[1]);
-    return cameraAt(eye, heading({ x: eye[0], y: eye[1] }, at), Math.atan2(eye[2] - bend * d * d, d), { cull, range, horizon: 0 }, cols, rows, s);
+    return cameraAt(eye, heading({ x: eye[0], y: eye[1] }, at), Math.atan2(eye[2] - bend * d * d, d), { cull, range, horizon: 0 }, cols, rows);
   };
   if (t < INTRO_GREEN) return facing(orbitEye(approach + ORBIT.swing * (1 - ease(t / INTRO_GREEN))), hole.pin);
   if (t < INTRO_BACK) {
@@ -146,7 +150,7 @@ export function introCamera(hole: Hole, play: Camera, t: number, s: ViewSettings
   const pitch = tilt + (-Math.asin(play.f[2]) - tilt) * u;
   // The far edge stays where the play view's far edge is, so no tree crosses it on the way down.
   const edge = play.range + Math.hypot(eye[0] - play.eye[0], eye[1] - play.eye[1]) + extra * (1 - u);
-  return cameraAt(eye, play.yaw, pitch, { cull, range: edge, horizon: 0 }, cols, rows, s);
+  return cameraAt(eye, play.yaw, pitch, { cull, range: edge, horizon: 0 }, cols, rows);
 }
 
 const lift = (cam: Camera, x: number, y: number) => cam.bend * ((x - cam.eye[0]) ** 2 + (y - cam.eye[1]) ** 2);
@@ -199,6 +203,51 @@ function shade(surface: SurfaceId, along: number, x: number, y: number): number 
   }
 }
 
+/** Ways to show a green's slopes; the slope lab shows them side by side, and any of them can be on at once. */
+export const SLOPE_LOOKS = [
+  { id: "flow", name: "Flowing dots", about: "Dots drift downhill over the green. The faster they drift, the steeper it is." },
+  { id: "arrows", name: "Arrows", about: "Marks point downhill. Brighter marks mean steeper ground; flat ground has none." },
+  { id: "shade", name: "Shading", about: "Lower ground is darker, so the ball rolls from light toward dark." },
+  { id: "lines", name: "Contour lines", about: "Lines of equal height, like a hiking map. Lines close together mean steep ground." },
+  { id: "read", name: "Read-out", about: "Words for the rise and the break, and the first part of the putt's curve." },
+] as const;
+export type SlopeLook = (typeof SLOPE_LOOKS)[number]["id"];
+/** The looks a player can turn on and off in the game. */
+export const PLAY_LOOKS = ["arrows", "shade"] as const;
+export type PlayLook = (typeof PLAY_LOOKS)[number];
+
+/** Height between contour lines, in yards (about 4 inches). */
+const CONTOUR_STEP = 0.1;
+/** In the shading look, the green's lowest ground is this bright and its highest ground this bright. */
+const DEPTH_SHADE = { low: 0.45, high: 1.35 };
+/** A green that rises less than this (about a foot, in yards) uses only part of the shading, so a nearly flat green stays nearly even. */
+const DEPTH_SPAN = 0.3;
+/** Slopes gentler than this get no arrow. */
+const FLAT = 0.006;
+
+const onGreen = (s: SurfaceId) => s === Surface.Green || s === Surface.Fringe;
+
+/** The line character nearest a direction on screen, given in columns right and rows down. */
+function lineChar(dc: number, dr: number): string {
+  const k = (((Math.round(Math.atan2(-dr, dc * CELL_ASPECT) / (Math.PI / 4)) % 4) + 4) % 4);
+  return "-/|\\"[k];
+}
+
+/** The arrow for a direction on the ground, measured against `facing`: up the screen is the way the view looks, so one slope gets one arrow everywhere. */
+function arrowFor(d: Point, facing: number): string {
+  const ahead = toward(facing);
+  return arrowCell(Math.round(Math.atan2(d.x * ahead.x + d.y * ahead.y, d.x * ahead.y - d.y * ahead.x) / (Math.PI / 4)));
+}
+
+/** How bright the shading look makes ground at height `z`: dark at the green's lowest ground, light at its highest. */
+function depthShade(z: number, c: Contour): number {
+  const t = clamp(0.5 + (z - (c.low + c.high) / 2) / Math.max(c.high - c.low, DEPTH_SPAN), 0, 1);
+  return DEPTH_SHADE.low + (DEPTH_SHADE.high - DEPTH_SHADE.low) * t;
+}
+
+/** A contour line or arrow color: the green's own, paler as the slope gets steeper. */
+const markColor = (steep: number, tint: Rgb) => lit(mix(LOOKS[Surface.Green].color, WHITE, clamp(0.3 + steep / 0.06, 0.3, 0.95)), tint);
+
 /** One camera's still picture and what the moving parts need: the `water` cells that ripple, each column's first ground row, the light, and the sun or moon. */
 export type View = {
   grid: Grid;
@@ -234,10 +283,35 @@ function groundDistance(cam: Camera, col: number, row: number): number {
   return t === null ? Infinity : t * Math.hypot(dx, dy);
 }
 
-/** The still picture for `cam`; `rays` is rays per cell each way, 2 for a still view and 1 (four times fewer) for a moving one. */
-export function renderView(hole: Hole, cam: Camera, rays = 2): View {
+/** Where the screen point (`col`, `row`) meets the ground, or null for sky. */
+function groundPoint(cam: Camera, col: number, row: number): Point | null {
+  const ux = ((col - cam.cx) * CELL_ASPECT) / cam.focal;
+  const uy = (cam.cy - row) / cam.focal;
+  const dx = cam.f[0] + cam.r[0] * ux + cam.u[0] * uy;
+  const dy = cam.f[1] + cam.r[1] * ux + cam.u[1] * uy;
+  const t = hitGround(cam, dx, dy, cam.f[2] + cam.u[2] * uy);
+  return t === null ? null : { x: cam.eye[0] + dx * t, y: cam.eye[1] + dy * t };
+}
+
+/** The mark for the slope at `p` as the camera sees it: a contour line across the slope (`across`), or an arrow pointing downhill; null where it is flat. */
+function slopeMark(cam: Camera, hole: Hole, p: Point, across: boolean): { ch: string; steep: number } | null {
+  const grade = slopeAt(hole, p.x, p.y);
+  const steep = Math.hypot(grade.x, grade.y);
+  if (steep < (across ? 1e-4 : FLAT)) return null;
+  if (!across) return { ch: arrowFor({ x: -grade.x, y: -grade.y }, cam.yaw), steep };
+  // A contour line follows its true direction on screen, so its cells join up into one line.
+  const a = project(cam, p.x, p.y, 0);
+  const b = project(cam, p.x - (grade.y / steep) * 0.5, p.y + (grade.x / steep) * 0.5, 0);
+  return a && b ? { ch: lineChar(b.col - a.col, b.row - a.row), steep } : null;
+}
+
+/** The still picture for `cam`; `rays` is rays per cell each way, 2 for a still view and 1 (four times fewer) for a moving one. `looks` draws the green's slopes that stand still. */
+export function renderView(hole: Hole, cam: Camera, rays = 2, looks: readonly SlopeLook[] = []): View {
   const { cols, rows, eye, f, r, u, focal, cx, cy } = cam;
   const light = lightOf(hole.sky);
+  const depth = hole.contour && looks.includes("shade") ? hole.contour : null;
+  const lines = hole.contour !== null && looks.includes("lines");
+  const arrows = hole.contour !== null && looks.includes("arrows");
   const grid = new Grid(cols, rows);
   const water: number[] = [];
   const groundTop = new Int16Array(cols).fill(rows);
@@ -248,6 +322,8 @@ export function renderView(hole: Hole, cam: Camera, rays = 2): View {
       counts.fill(0);
       let hits = 0;
       let bright = 0;
+      let low = Infinity;
+      let high = -Infinity;
       const sum: Rgb = [0, 0, 0];
       for (let sy = 0; sy < rays; sy++) {
         for (let sx = 0; sx < rays; sx++) {
@@ -263,7 +339,13 @@ export function renderView(hole: Hole, cam: Camera, rays = 2): View {
           const fog = clamp((Math.hypot(gx - eye[0], gy - eye[1]) - light.fogFrom) / 520, 0, 1) ** 0.7 * light.fog;
           const l = shade(g.surface, g.along, gx, gy);
           // Far ground turns grey and a little dimmer, never brighter than near grass, so distance reads softly on the dark screen.
-          const c = scale(mix(lit(scale(LOOKS[g.surface].color, 0.75 + 0.45 * l), light.tint), light.haze, fog), 1 - 0.35 * fog);
+          let c = scale(mix(lit(scale(LOOKS[g.surface].color, 0.75 + 0.45 * l), light.tint), light.haze, fog), 1 - 0.35 * fog);
+          if ((depth || lines) && onGreen(g.surface)) {
+            const z = heightAt(hole, gx, gy);
+            if (depth) c = scale(c, depthShade(z, depth));
+            low = Math.min(low, z);
+            high = Math.max(high, z);
+          }
           counts[g.surface]++;
           hits++;
           bright += l;
@@ -278,6 +360,17 @@ export function renderView(hole: Hole, cam: Camera, rays = 2): View {
       const ch = chars[clamp(Math.floor((bright / hits) * chars.length), 0, chars.length - 1)];
       grid.put(col, row, ch, scale(sum, 1 / hits));
       if (surface === Surface.Water) water.push(row * cols + col);
+      if (lines && onGreen(surface) && Math.floor(low / CONTOUR_STEP) !== Math.floor(high / CONTOUR_STEP)) {
+        const p = groundPoint(cam, col + 0.5, row + 0.5);
+        const mark = p && slopeMark(cam, hole, p, true);
+        if (mark) grid.put(col, row, mark.ch, markColor(mark.steep, light.tint));
+      }
+      // Arrows sit on every second row and every fifth column, staggered.
+      if (arrows && onGreen(surface) && row % 2 === 0 && (col + (row % 4 ? 2 : 0)) % 5 === 0) {
+        const p = groundPoint(cam, col + 0.5, row + 0.5);
+        const mark = p && slopeMark(cam, hole, p, false);
+        if (mark) grid.put(col, row, mark.ch, markColor(mark.steep, light.tint));
+      }
     }
   }
 
@@ -450,6 +543,74 @@ function paintSmallPine(grid: Grid, taken: Uint8Array, x: number, base: number, 
 }
 
 const put = (grid: Grid, x: number, y: number, ch: string, c: Rgb) => grid.put(Math.floor(x), Math.floor(y), ch, c);
+
+/** How many flowing dots, how many seconds each one lives, and yards a second per unit of slope. */
+const FLOW = { dots: 90, life: 2.6, speed: 50 };
+
+export type FlowDot = { p: Point; glow: number };
+
+/** Dots that drift downhill over the green, each from a fresh random spot every FLOW.life seconds; steeper ground carries them faster. */
+export function flowDots(hole: Hole, time: number): FlowDot[] {
+  if (!hole.contour) return [];
+  const g = hole.green;
+  const [sin, cos] = [Math.sin(g.angle), Math.cos(g.angle)];
+  const dots: FlowDot[] = [];
+  for (let i = 0; i < FLOW.dots; i++) {
+    const clock = time / FLOW.life + hash(i, 7);
+    const cycle = Math.floor(clock);
+    const age = clock - cycle;
+    const a = hash(i, cycle * 3 + 1) * Math.PI * 2;
+    const r = Math.sqrt(hash(i, cycle * 3 + 2)) * 0.95;
+    const [across, along] = [Math.cos(a) * r * g.rx, Math.sin(a) * r * g.ry];
+    let p = { x: g.x + across * cos + along * sin, y: g.y - across * sin + along * cos };
+    const steps = Math.ceil(age * 8);
+    const dt = (age * FLOW.life) / Math.max(1, steps);
+    for (let k = 0; k < steps; k++) {
+      const grade = slopeAt(hole, p.x, p.y);
+      p = { x: p.x - grade.x * FLOW.speed * dt, y: p.y - grade.y * FLOW.speed * dt };
+    }
+    if (inBlob(g, p.x, p.y)) dots.push({ p, glow: Math.sin(Math.PI * age) });
+  }
+  return dots;
+}
+
+const flowColor = (glow: number, tint: Rgb) => scale(lit(mix(LOOKS[Surface.Green].color, WHITE, 0.7), tint), 0.4 + 0.6 * glow);
+
+/** The flowing dots on the 3D view; draw them before the golfer, flag and ball so those stay on top. */
+export function drawFlow(frame: Grid, view: View, dots: FlowDot[]) {
+  for (const d of dots) {
+    const at = project(view.cam, d.p.x, d.p.y, 0);
+    if (at) put(frame, at.col, at.row, ".", flowColor(d.glow, view.light.tint));
+  }
+}
+
+/** How much of a putt's path the read-out shows: enough to see the curve start, not where it ends. */
+const PUTT_LINE_SHARE = 0.45;
+
+/** The first part of a putt's path, the part the read-out shows. */
+export function puttLineStart(line: Point[]): Point[] {
+  const total = line.reduce((sum, p, i) => (i ? sum + dist(line[i - 1], p) : 0), 0);
+  const start = [line[0]];
+  for (let i = 1, walked = 0; i < line.length; i++) {
+    walked += dist(line[i - 1], line[i]);
+    if (walked > total * PUTT_LINE_SHARE) break;
+    start.push(line[i]);
+  }
+  return start;
+}
+
+/** A putt's path as a line of ":" marks, one a cell. */
+export function drawPuttLine(frame: Grid, cam: Camera, line: Point[]) {
+  let last = -1;
+  for (const point of line) {
+    const p = project(cam, point.x, point.y, 0);
+    if (!p) continue;
+    const cell = Math.floor(p.row) * frame.cols + Math.floor(p.col);
+    if (cell === last) continue;
+    last = cell;
+    put(frame, p.col, p.row, ":", AIM);
+  }
+}
 
 /** The flag on its pin, at least two rows tall and streaming with the wind; it covers the aim line's dots but never a mark's number. */
 export function drawFlag(frame: Grid, cam: Camera, hole: Hole, time: number) {
@@ -628,9 +789,38 @@ const MAP_CHARS: Record<SurfaceId, string> = {
 /** The map never shows less than this many yards up and down, so a short putt still has some green around it. */
 const MAP_MIN_SPAN = 16;
 
+/** The quarter marks the map must fit: those short of the pin and the first one past it, so a chip's map stays on the green. */
+export function markPoints(hole: Hole, ball: Ball, aim: number, clubIndex: number): Point[] {
+  const d = toward(aim);
+  const carries = quarterCarries(hole, ball, clubIndex);
+  const past = carries.findIndex((carry) => carry >= dist(ball, hole.pin));
+  return carries.slice(0, past < 0 ? carries.length : past + 1).map((carry) => ({ x: ball.x + d.x * carry, y: ball.y + d.y * carry }));
+}
+
+/** What a map shows: the shot from the ball (the corner map), the whole hole, or the green up close. */
+export type MapMode = "shot" | "hole" | "green";
+/** The green up close shows this many yards past its edge, so bunkers and water beside it show. */
+const GREEN_MARGIN = 10;
+/** A ball this close to the pin stays in the green close-up, so a chip shows where it starts. */
+const CHIP_RANGE = 60;
+
+/** The full map shows the green up close when `club` can reach it, so the player sees what the shot lands on, and the whole hole otherwise. */
+export function fullMapMode(hole: Hole, ball: Ball, club: number): MapMode {
+  return shotReach(hole, ball, club) >= dist(ball, hole.green) - Math.max(hole.green.rx, hole.green.ry) ? "green" : "hole";
+}
+
 /** What the map must show: `fit` both ways, while `ahead` (the green and the hole just past the pin) only stretches it up and down. */
-export function mapFocus(hole: Hole, ball: Point, whole: boolean, marks: Point[]): { fit: Point[]; ahead: Point[] } {
-  if (whole) return { fit: hole.path, ahead: [] };
+export function mapFocus(hole: Hole, ball: Point, mode: MapMode, marks: Point[]): { fit: Point[]; ahead: Point[] } {
+  if (mode === "hole") return { fit: hole.path, ahead: [] };
+  if (mode === "green") {
+    const g = hole.green;
+    const reach = Math.max(g.rx, g.ry) + GREEN_MARGIN;
+    const ring = Array.from({ length: 8 }, (_, k) => {
+      const d = toward((k * Math.PI) / 4);
+      return { x: g.x + d.x * reach, y: g.y + d.y * reach };
+    });
+    return { fit: dist(ball, hole.pin) <= CHIP_RANGE ? [...ring, ball] : ring, ahead: [] };
+  }
   const d = toward(heading(ball, hole.pin));
   const forward = (p: Point) => (p.x - ball.x) * d.x + (p.y - ball.y) * d.y;
   const far = forward(hole.pin) + 12;
@@ -643,8 +833,8 @@ export function mapFocus(hole: Hole, ball: Point, whole: boolean, marks: Point[]
   return { fit: [ball, hole.pin, ...marks], ahead: [...edges, ...hole.path.filter((p) => forward(p) > 0 && forward(p) <= far)] };
 }
 
-/** The map turned so the shot from `from` to the pin runs straight up, scaled to show `focus` (see mapFocus). */
-export function renderMap(hole: Hole, cols: number, rows: number, from: Point, focus: { fit: Point[]; ahead: Point[] }): MapView {
+/** The map turned so the shot from `from` to the pin runs straight up, scaled to show `focus` (see mapFocus); `looks` draws the green's slopes that stand still. */
+export function renderMap(hole: Hole, cols: number, rows: number, from: Point, focus: { fit: Point[]; ahead: Point[] }, looks: readonly SlopeLook[] = []): MapView {
   const grid = new Grid(cols, rows);
   const f = toward(heading(from, hole.pin));
   const r = { x: f.y, y: -f.x };
@@ -678,17 +868,42 @@ export function renderMap(hole: Hole, cols: number, rows: number, from: Point, f
     return { x: r.x * a + f.x * b, y: r.y * a + f.y * b };
   };
   const counts = new Uint8Array(8);
+  const depth = hole.contour && looks.includes("shade") ? hole.contour : null;
+  const lines = hole.contour !== null && looks.includes("lines");
+  const arrows = hole.contour !== null && looks.includes("arrows");
+  /** A world direction as cells on the map: columns right and rows down. */
+  const onMap = (d: Point) => ({ dc: (d.x * r.x + d.y * r.y) / (CELL_ASPECT * yards), dr: -(d.x * f.x + d.y * f.y) / yards });
+  const light = lightOf(hole.sky);
   for (let row = 0; row < rows; row++) {
     for (let col = 0; col < cols; col++) {
       counts.fill(0);
+      let low = Infinity;
+      let high = -Infinity;
       for (let k = 0; k < 4; k++) {
         const p = toWorld(col + 0.25 + (k % 2) * 0.5, row + 0.25 + Math.floor(k / 2) * 0.5);
         counts[groundAt(hole, p.x, p.y).surface]++;
+        if (lines) {
+          const z = heightAt(hole, p.x, p.y);
+          low = Math.min(low, z);
+          high = Math.max(high, z);
+        }
       }
       let surface: SurfaceId = Surface.Trees;
       for (let s = 1; s < 8; s++) if (counts[s] > counts[surface]) surface = s as SurfaceId;
       const c = LOOKS[surface].color;
-      grid.put(col, row, MAP_CHARS[surface], surface === Surface.Trees ? scale(PINE, 0.9) : scale(c, 0.85));
+      const mid = toWorld(col + 0.5, row + 0.5);
+      const green = onGreen(surface);
+      const grade = green && (lines || arrows) ? slopeAt(hole, mid.x, mid.y) : null;
+      const steep = grade ? Math.hypot(grade.x, grade.y) : 0;
+      if (grade && lines && Math.floor(low / CONTOUR_STEP) !== Math.floor(high / CONTOUR_STEP) && steep > 1e-4) {
+        const m = onMap({ x: -grade.y, y: grade.x });
+        grid.put(col, row, lineChar(m.dc, m.dr), markColor(steep, light.tint));
+      } else if (grade && arrows && steep >= FLAT && row % 2 === 0 && (col + (row % 4 ? 1 : 0)) % 3 === 0) {
+        grid.put(col, row, arrowFor({ x: -grade.x, y: -grade.y }, heading(from, hole.pin)), markColor(steep, light.tint));
+      } else {
+        const shaded = depth && green ? depthShade(heightAt(hole, mid.x, mid.y), depth) : 1;
+        grid.put(col, row, MAP_CHARS[surface], surface === Surface.Trees ? scale(PINE, 0.9) : scale(c, 0.85 * shaded));
+      }
     }
   }
   const toCell = (p: Point) => {
@@ -711,7 +926,7 @@ export function composeMap(
   frame: Grid,
   x0: number,
   y0: number,
-  o: { hole: Hole; ball: Point; aim: number | null; marks: number[]; samples: Sample[] | null; upTo: number; history: Point[] },
+  o: { hole: Hole; ball: Point; aim: number | null; marks: number[]; samples: Sample[] | null; upTo: number; history: Point[]; flow?: FlowDot[]; line?: Point[] },
 ) {
   const { grid } = map;
   for (let row = 0; row < grid.rows; row++) {
@@ -724,11 +939,13 @@ export function composeMap(
     const cell = map.toCell(p);
     if (cell.col >= 0 && cell.row >= 0 && cell.col < grid.cols && cell.row < grid.rows) frame.put(x0 + Math.floor(cell.col), y0 + Math.floor(cell.row), ch, c);
   };
+  for (const d of o.flow ?? []) at(d.p, ".", flowColor(d.glow, [1, 1, 1]));
   for (const p of o.history) at(p, "x", scale(WHITE, 0.6));
   if (o.samples) for (let k = 0; k <= Math.min(o.upTo, o.samples.length - 1); k += 3) at(o.samples[k], ".", WHITE);
   const d = toward(o.aim ?? 0);
   const along = (s: number) => ({ x: o.ball.x + d.x * s, y: o.ball.y + d.y * s });
   if (o.aim !== null) for (let s = 6; s < o.marks[o.marks.length - 1]; s += 6) at(along(s), ".", scale(AIM, 0.8));
+  for (const p of o.line ?? []) at(p, ":", AIM);
   at(o.hole.pin, "P", FLAG);
   // As in the 3D view, a quarter mark's number on the pin wins: it says that mark reaches the hole.
   if (o.aim !== null) o.marks.forEach((s, k) => at(along(s), String(k + 1), AIM));
