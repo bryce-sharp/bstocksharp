@@ -22,6 +22,30 @@ export type Point = { x: number; y: number };
 export type Blob = Point & { rx: number; ry: number; angle: number; wobble: number };
 export type Tree = Point & { height: number; seed: number };
 
+/** One part of a green's shape, in yards from the green's middle; the parts add up to its height. */
+export type ContourPart =
+  /** The whole green leans: `grade` is the rise per yard, pointing uphill. */
+  | { kind: "tilt"; grade: Point }
+  /** A round rise, or a dip when `h` is below zero. */
+  | { kind: "bump"; at: Point; r: number; h: number }
+  /** A long rise along `angle`, `w` yards wide. */
+  | { kind: "ridge"; at: Point; angle: number; w: number; h: number }
+  /** A ramp up to a higher level, rising `h` toward `angle` over about `w` yards each side of `at`. */
+  | { kind: "step"; at: Point; angle: number; w: number; h: number };
+
+export const GREEN_SHAPES = ["tilted", "tiers", "ridge", "bowl", "crown", "double"] as const;
+export type GreenShape = (typeof GREEN_SHAPES)[number];
+export const GREEN_NAMES: Record<GreenShape, { name: string; about: string }> = {
+  tilted: { name: "Tilted", about: "The whole green leans one way." },
+  tiers: { name: "Two tiers", about: "A low level and a high level, with a ramp between them." },
+  ridge: { name: "Ridge", about: "A spine across the green. A putt over it breaks one way, then the other." },
+  bowl: { name: "Bowl", about: "A dip in the middle that gathers the ball." },
+  crown: { name: "Crown", about: "A dome that sends the ball off toward the edges." },
+  double: { name: "Double break", about: "A lean, plus a rise to one side." },
+};
+/** A green's rises and dips, a few feet high, which make putts break; `low` and `high` are the lowest and highest ground on the green and fringe. */
+export type Contour = { shape: GreenShape; parts: ContourPart[]; low: number; high: number };
+
 export type Hole = {
   seed: string;
   par: 3 | 4 | 5;
@@ -34,6 +58,8 @@ export type Hole = {
   tee: Point;
   pin: Point;
   green: Blob;
+  /** The green's slopes; null is a flat green. */
+  contour: Contour | null;
   bunkers: Blob[];
   ponds: Blob[];
   /** Miles per hour, in the hole's axes. */
@@ -126,6 +152,88 @@ export function groundAt(h: Hole, x: number, y: number): Ground {
 }
 
 export const surfaceAt = (h: Hole, x: number, y: number) => groundAt(h, x, y).surface;
+
+/** Past the green and its fringe, the slopes settle to the flat course over this many yards. */
+const RUNOFF = 12;
+
+const smoothstep = (t: number) => {
+  const u = clamp(t, 0, 1);
+  return u * u * (3 - 2 * u);
+};
+
+function partHeight(part: ContourPart, x: number, y: number): number {
+  switch (part.kind) {
+    case "tilt":
+      return part.grade.x * x + part.grade.y * y;
+    case "bump":
+      return part.h * Math.exp(-((x - part.at.x) ** 2 + (y - part.at.y) ** 2) / part.r ** 2);
+    case "ridge": {
+      const across = toward(part.angle + Math.PI / 2);
+      return part.h * Math.exp(-(((x - part.at.x) * across.x + (y - part.at.y) * across.y) ** 2) / part.w ** 2);
+    }
+    case "step": {
+      const up = toward(part.angle);
+      return part.h * 0.5 * (1 + Math.tanh(((x - part.at.x) * up.x + (y - part.at.y) * up.y) / part.w));
+    }
+  }
+}
+
+/** The ground's height in yards; only a green with a contour, and the run-off around it, is above zero. */
+export function heightAt(h: Hole, x: number, y: number): number {
+  if (!h.contour) return 0;
+  const dx = x - h.green.x;
+  const dy = y - h.green.y;
+  const out = Math.hypot(dx, dy) - Math.max(h.green.rx, h.green.ry) - FRINGE;
+  if (out >= RUNOFF) return 0;
+  let z = 0;
+  for (const part of h.contour.parts) z += partHeight(part, dx, dy);
+  return z * (1 - smoothstep(out / RUNOFF));
+}
+
+/** The ground's slope: yards of rise per yard, pointing uphill. */
+export function slopeAt(h: Hole, x: number, y: number): Point {
+  if (!h.contour) return { x: 0, y: 0 };
+  const e = 0.1;
+  return { x: (heightAt(h, x + e, y) - heightAt(h, x - e, y)) / (2 * e), y: (heightAt(h, x, y + e) - heightAt(h, x, y - e)) / (2 * e) };
+}
+
+/** A green's slopes for a shape; real greens lean 1 to 3 percent, and a tier rises about a foot. */
+function makeParts(g: Blob, shape: GreenShape, rng: Rng): ContourPart[] {
+  const up = rng.next() * Math.PI * 2;
+  const size = Math.min(g.rx, g.ry);
+  const lean = (grade: number, angle = up): ContourPart => ({ kind: "tilt", grade: { x: Math.sin(angle) * grade, y: Math.cos(angle) * grade } });
+  const off = (share: number, angle: number): Point => ({ x: Math.sin(angle) * size * share, y: Math.cos(angle) * size * share });
+  const side = rng.next() < 0.5 ? -1 : 1;
+  const parts: Record<GreenShape, () => ContourPart[]> = {
+    tilted: () => [lean(0.018 + rng.next() * 0.012)],
+    tiers: () => [lean(0.008), { kind: "step", at: off((rng.next() - 0.5) * 0.6, up), angle: up, w: 1.6, h: 0.3 + rng.next() * 0.08 }],
+    ridge: () => [lean(0.008, up + Math.PI / 2), { kind: "ridge", at: off((rng.next() - 0.5) * 0.5, up), angle: up + Math.PI / 2, w: 3 + rng.next(), h: 0.22 + rng.next() * 0.06 }],
+    bowl: () => [lean(0.006), { kind: "bump", at: off(rng.next() * 0.3, up), r: size * 0.75, h: -(0.3 + rng.next() * 0.08) }],
+    crown: () => [{ kind: "bump", at: off(rng.next() * 0.3, up), r: size * 0.8, h: 0.33 + rng.next() * 0.08 }],
+    double: () => [lean(0.016), { kind: "bump", at: off(0.5, up + (side * Math.PI) / 2), r: size * 0.5, h: 0.24 }],
+  };
+  return parts[shape]();
+}
+
+/** The same hole with a green of this shape, or flat; a hole and a shape always give the same slopes. */
+export function withGreen(h: Hole, shape: GreenShape | null): Hole {
+  if (!shape) return { ...h, contour: null };
+  const contour: Contour = { shape, parts: makeParts(h.green, shape, makeRng(`green:${h.seed}:${shape}`)), low: Infinity, high: -Infinity };
+  const sloped = { ...h, contour };
+  // The wobbly edge reaches at most half again past the green's radius.
+  const reach = (Math.max(h.green.rx, h.green.ry) + FRINGE) * 1.5;
+  for (let dx = -reach; dx <= reach; dx += 0.5) {
+    for (let dy = -reach; dy <= reach; dy += 0.5) {
+      const x = h.green.x + dx;
+      const y = h.green.y + dy;
+      if (!inBlob(h.green, x, y, FRINGE)) continue;
+      const z = heightAt(sloped, x, y);
+      contour.low = Math.min(contour.low, z);
+      contour.high = Math.max(contour.high, z);
+    }
+  }
+  return sloped;
+}
 
 /** How far a tree's branches reach from its trunk at height `z`, in yards: a thin trunk, then a cone from a tenth of its height up, as the painters draw it. */
 export function treeReach(t: Tree, z: number): number {
@@ -334,6 +442,7 @@ function build(seed: string, range: boolean): Hole {
     tee: { x: 0, y: 0 },
     pin,
     green,
+    contour: null,
     bunkers,
     ponds,
     wind: { x: 0, y: 0 },

@@ -1,5 +1,6 @@
 import { clamp } from "@/components/misc/winter/paint";
-import { Surface, dist, heading, nearest, surfaceAt, toward, treeReach, underTree, type Hole, type Point, type SurfaceId, type Tree } from "./course";
+import { Surface, dist, heading, heightAt, nearest, slopeAt, surfaceAt, toward, treeReach, underTree, type Hole, type Point, type SurfaceId, type Tree } from "./course";
+import { OVER, QUARTERS } from "./meter";
 import { effectsOf } from "./sky";
 
 // Clubs and the ball's path: a carry through the air, then a bounce and a roll that each surface slows differently.
@@ -96,56 +97,72 @@ function swingCarry(hole: Hole, ball: Ball, clubIndex: number): number {
 /** True when this swing is a chip: a wedge near the pin, swinging short of its full carry. */
 export const isChip = (hole: Hole, ball: Ball, clubIndex: number) => clubIndex !== PUTTER && swingCarry(hole, ball, clubIndex) < CLUBS[clubIndex].carry;
 
-type Roll = { pts: Point[]; stop: SurfaceId; holed: boolean; wet: Point | null };
+/** The slope that pulls as hard as a green's friction holds, in yards of rise per yard: on a green, a ball stops only where the ground is gentler than this. */
+const HOLD = 0.1;
 
+/** A roll's points and the time at each one; time is in the roll's own units, since the samples set how fast it plays. */
+type Roll = { pts: Point[]; times: number[]; stop: SurfaceId; holed: boolean; wet: Point | null };
+
+/** Rolls the ball from `from` along `angle`, fast enough to go `budget` yards on a flat green: each surface's friction slows it, slopes pull it downhill, and each step moves it about `step` yards. */
 function roll(hole: Hole, from: Point, angle: number, budget: number, step: number): Roll {
   const d = toward(angle);
+  const start = Math.sqrt(2 * budget);
   const pts: Point[] = [from];
+  const times = [0];
+  let v = { x: d.x * start, y: d.y * start };
   let p = from;
-  let left = budget;
+  let t = 0;
   let stop = surfaceAt(hole, p.x, p.y);
-  while (left > 0) {
-    const next = { x: p.x + d.x * step, y: p.y + d.y * step };
+  for (let k = 0; k < 20000; k++) {
+    const grade = slopeAt(hole, p.x, p.y);
+    const pull = { x: -grade.x / HOLD, y: -grade.y / HOLD };
+    const friction = FRICTION[stop];
+    const speed = Math.hypot(v.x, v.y);
+    if (speed < 1e-3 && Math.hypot(pull.x, pull.y) <= friction) break;
+    const dt = step / Math.max(speed, 0.5);
+    const free = { x: v.x + pull.x * dt, y: v.y + pull.y * dt };
+    const left = Math.hypot(free.x, free.y);
+    const keep = left > friction * dt ? 1 - (friction * dt) / left : 0;
+    const after = { x: free.x * keep, y: free.y * keep };
+    const next = { x: p.x + (v.x + after.x) * 0.5 * dt, y: p.y + (v.y + after.y) * 0.5 * dt };
     const s = surfaceAt(hole, next.x, next.y);
-    if (s === Surface.Water) return { pts, stop, holed: false, wet: next };
+    if (s === Surface.Water) return { pts, times, stop, holed: false, wet: next };
+    t += dt;
     pts.push(next);
+    times.push(t);
     p = next;
+    v = after;
     stop = s;
     if (s === Surface.Sand) break;
-    left -= step * FRICTION[s];
-    if (dist(p, hole.pin) < CUP && left < DROP_SPEED) {
+    // The speed left, as yards of roll on a flat green.
+    if (dist(p, hole.pin) < CUP && (v.x * v.x + v.y * v.y) / 2 < DROP_SPEED) {
       pts.push(hole.pin);
-      return { pts, stop, holed: true, wet: null };
+      times.push(t + step);
+      return { pts, times, stop, holed: true, wet: null };
     }
   }
-  return { pts, stop, holed: false, wet: null };
-}
-
-/** The point `s` yards along a path of points. */
-function along(pts: Point[], s: number): Point {
-  for (let i = 1; i < pts.length; i++) {
-    const seg = dist(pts[i - 1], pts[i]);
-    if (s <= seg || i === pts.length - 1) {
-      const t = seg ? clamp(s / seg, 0, 1) : 1;
-      return { x: pts[i - 1].x + (pts[i].x - pts[i - 1].x) * t, y: pts[i - 1].y + (pts[i].y - pts[i - 1].y) * t };
-    }
-    s -= seg;
-  }
-  return pts[pts.length - 1];
+  return { pts, times, stop, holed: false, wet: null };
 }
 
 const pathLength = (pts: Point[]) => pts.reduce((sum, p, i) => (i ? sum + dist(pts[i - 1], p) : 0), 0);
 
-/** Samples a roll that slows to a stop, with one small hop at the start. */
+/** Samples a roll as it slows to a stop, with one small hop at the start; its playing time follows its length. */
 function rollSamples(r: Roll, hop: number, putt: boolean): Sample[] {
   const length = pathLength(r.pts);
   const time = putt ? Math.min(4.5, 0.5 + length / 6) : 0.35 + length / 14;
   const n = Math.max(1, Math.round(time * SAMPLE_HZ));
+  const total = r.times[r.times.length - 1];
   const samples: Sample[] = [];
+  let i = 1;
   for (let k = 1; k <= n; k++) {
     const t = k / n;
-    const p = along(r.pts, length * (1 - (1 - t) ** 2));
-    samples.push({ ...p, z: t < 0.3 ? hop * Math.sin((Math.PI * t) / 0.3) : 0 });
+    const at = total * t;
+    while (i < r.pts.length - 1 && r.times[i] < at) i++;
+    const a = r.pts[Math.max(0, i - 1)];
+    const b = r.pts[Math.min(i, r.pts.length - 1)];
+    const span = r.times[Math.min(i, r.pts.length - 1)] - r.times[Math.max(0, i - 1)];
+    const u = span > 0 ? clamp((at - r.times[i - 1]) / span, 0, 1) : 1;
+    samples.push({ x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u, z: t < 0.3 ? hop * Math.sin((Math.PI * t) / 0.3) : 0 });
   }
   if (r.holed) samples.push({ ...samples[samples.length - 1], z: -0.1 });
   return samples;
@@ -230,6 +247,13 @@ export function plannedCarry(hole: Hole, ball: Ball, clubIndex: number, power: n
   return swingCarry(hole, ball, clubIndex) * Math.min(power, 1.1) * carryShare(hole, ball, clubIndex);
 }
 
+/** The quarter marks as the distance each one carries; the meter, the aim line and the map all number them 1 to 4. */
+export const quarterCarries = (hole: Hole, ball: Ball, clubIndex: number) => QUARTERS.map((power) => plannedCarry(hole, ball, clubIndex, power));
+
+/** The farthest this club can send the ball, which is as far as the view needs to show. */
+export const shotReach = (hole: Hole, ball: Ball, clubIndex: number) =>
+  clubIndex === PUTTER ? plannedCarry(hole, ball, PUTTER, 1) * 1.5 : plannedCarry(hole, ball, clubIndex, OVER) + CLUBS[clubIndex].roll;
+
 /** A chip is a shorter swing of the same club, so its height, roll and curve all shrink with it. */
 const swingShare = (hole: Hole, ball: Ball, clubIndex: number) => swingCarry(hole, ball, clubIndex) / CLUBS[clubIndex].carry;
 
@@ -309,6 +333,28 @@ export function strike(hole: Hole, ball: Ball, aim: number, clubIndex: number, p
   samples.push(...rollSamples(r, ROLL_ON_LANDING[landing] ? Math.min(1.5, apex * 0.05) * soft : 0, false));
   if (r.wet) return wetShot(hole, samples, n, ball, r.wet);
   return { samples, landedAt: n, rest: r.pts[r.pts.length - 1], lie: r.stop, penalty: false, holed: r.holed, tree: null };
+}
+
+/** The path of a pure putt along `aim`, struck to roll a foot past the pin on a flat green. */
+export const puttLine = (hole: Hole, ball: Point, aim: number) => roll(hole, ball, aim, dist(ball, hole.pin) + 1 / 3, 0.05).pts;
+
+/** How a putt straight at the pin plays, in yards: the rise to the pin, and how far the ball ends up beside it (right is positive). */
+export function readGreen(hole: Hole, ball: Point): { rise: number; across: number } {
+  const d = toward(heading(ball, hole.pin));
+  const reach = dist(ball, hole.pin);
+  const line = puttLine(hole, ball, heading(ball, hole.pin));
+  // Beside the pin: where the ball passes the pin's distance, or where it stops short of it.
+  const at = line.find((p) => (p.x - ball.x) * d.x + (p.y - ball.y) * d.y >= reach) ?? line[line.length - 1];
+  return { rise: heightAt(hole, hole.pin.x, hole.pin.y) - heightAt(hole, ball.x, ball.y), across: (at.x - ball.x) * d.y - (at.y - ball.y) * d.x };
+}
+
+/** A green read in words, to the nearest half foot, such as "UPHILL 1 FT, BREAKS 2.5 FT LEFT TO RIGHT". */
+export function readWords(read: { rise: number; across: number }): string {
+  const feet = (yards: number) => String(Math.round(Math.abs(yards) * 6) / 2);
+  const rise = Math.abs(read.rise) * 3 < 0.25 ? "LEVEL" : `${read.rise > 0 ? "UPHILL" : "DOWNHILL"} ${feet(read.rise)} FT`;
+  const way = read.across > 0 ? "LEFT TO RIGHT" : "RIGHT TO LEFT";
+  const breaks = Math.abs(read.across) * 3 < 0.25 ? "STRAIGHT" : `BREAKS ${feet(read.across)} FT ${way}`;
+  return `${rise}, ${breaks}`;
 }
 
 /** The shortest club that reaches the pin, or the putter on the green. */
