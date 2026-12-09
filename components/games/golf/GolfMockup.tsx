@@ -3,6 +3,7 @@
 import * as React from "react";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
+import ButtonBase from "@mui/material/ButtonBase";
 import IconButton from "@mui/material/IconButton";
 import Paper from "@mui/material/Paper";
 import Stack from "@mui/material/Stack";
@@ -10,9 +11,12 @@ import Typography from "@mui/material/Typography";
 import ChevronLeftIcon from "@mui/icons-material/ChevronLeft";
 import ChevronRightIcon from "@mui/icons-material/ChevronRight";
 import CloseIcon from "@mui/icons-material/Close";
+import CloseFullscreenIcon from "@mui/icons-material/CloseFullscreen";
 import ExpandLessIcon from "@mui/icons-material/ExpandLess";
 import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
-import MapOutlinedIcon from "@mui/icons-material/MapOutlined";
+import GradientIcon from "@mui/icons-material/Gradient";
+import OpenInFullIcon from "@mui/icons-material/OpenInFull";
+import SouthEastIcon from "@mui/icons-material/SouthEast";
 import TerrainOutlinedIcon from "@mui/icons-material/TerrainOutlined";
 import TuneIcon from "@mui/icons-material/Tune";
 import Link from "@/components/shared/AppLink";
@@ -546,6 +550,8 @@ function sideBox(map: Rect, full: boolean): Rect | null {
 }
 
 type Rect = { x: number; y: number; w: number; h: number };
+/** A box on the page, in pixels. */
+type PxBox = { left: number; top: number; width: number; height: number };
 
 function draw(ctx: CanvasRenderingContext2D, screen: Screen, frame: Grid, boxes: Rect[], buckets: Map<number, number[]>) {
   const { width, height, cellW, cellH, rows } = screen;
@@ -592,6 +598,24 @@ const SLOPE_NAMES: Record<PlayLook, string> = { arrows: "Arrows", shade: "Shadin
 const SLOPE_STEPS: readonly (readonly PlayLook[])[] = [PLAY_LOOKS, ["arrows"], ["shade"], []];
 const slopeWords = (looks: readonly PlayLook[]) => looks.map((l) => SLOPE_NAMES[l].toLowerCase()).join(" and ") || "off";
 
+/** The slopes button's face: an arrow, a shaded square, both, or a crossed-out hill, so each setting has its own shape and not only its own color. */
+function SlopesFace({ looks }: { looks: readonly PlayLook[] }) {
+  if (!looks.length) {
+    return (
+      <Box sx={{ position: "relative", display: "flex" }}>
+        <TerrainOutlinedIcon />
+        <Box sx={{ position: "absolute", left: -3, right: -3, top: "50%", height: 2, bgcolor: "currentColor", transform: "rotate(-35deg)" }} />
+      </Box>
+    );
+  }
+  return (
+    <>
+      {looks.includes("arrows") ? <SouthEastIcon fontSize="small" /> : null}
+      {looks.includes("shade") ? <GradientIcon fontSize="small" /> : null}
+    </>
+  );
+}
+
 /** A row of buttons that picks one of `items`; the picked one is filled. */
 const labelled = <T extends string>(items: readonly T[]) => items.map((value) => ({ value, label: value[0].toUpperCase() + value.slice(1) }));
 
@@ -602,6 +626,8 @@ export default function GolfMockup() {
   const [mode, setMode] = React.useState<Mode>(startMode);
   const [panelOpen, setPanelOpen] = React.useState(false);
   const [fullMap, setFullMap] = React.useState(false);
+  /** Where the corner map and the full map are on screen, so a tap on the map can open or close it and the slopes button can sit beside it. */
+  const [mapAt, setMapAt] = React.useState<{ corner: PxBox; full: PxBox } | null>(null);
   const [skyPick, setSkyPick] = React.useState<Partial<Conditions>>(startSky);
   const [soundOn, setSoundOn] = React.useState(true);
   const [green, setGreen] = React.useState<GreenShape | null>(startGreen);
@@ -616,6 +642,7 @@ export default function GolfMockup() {
   const live = React.useRef({ fullMap, slopes });
   const wrapRef = React.useRef<HTMLDivElement>(null);
   const statusRef = React.useRef<HTMLDivElement>(null);
+  const toolsRef = React.useRef<HTMLDivElement>(null);
   const canvasRef = React.useRef<HTMLCanvasElement>(null);
   /** The sound lab's picks once sound may play, or null while it is off or waiting for the first tap or key. */
   const picks = React.useRef<Picks | null>(null);
@@ -714,6 +741,8 @@ export default function GolfMockup() {
       const cellW = ctx.measureText("M").width;
       screen = { cellW, cellH, width, height, cols: Math.floor(width / cellW), rows: Math.floor(height / cellH) };
       frame = new Grid(screen.cols, screen.rows);
+      const px = (r: Rect): PxBox => ({ left: r.x * cellW, top: r.y * cellH, width: r.w * cellW, height: r.h * cellH });
+      setMapAt({ corner: px(mapBox(screen.cols, screen.rows, false)), full: px(mapBox(screen.cols, screen.rows, true)) });
     };
     const observer = new ResizeObserver(resize);
     observer.observe(wrap);
@@ -727,6 +756,8 @@ export default function GolfMockup() {
       last = now;
       const before = g.phase;
       tick(g, now);
+      // The map's tap area and the slopes button stay hidden until the first frame, and out of the opening flyover.
+      if (toolsRef.current) toolsRef.current.style.visibility = g.phase === "intro" ? "hidden" : "visible";
       if (picks.current) {
         hear(g, before, now, picks.current, ears.current);
         hearSky(g, picks.current, ears.current);
@@ -899,7 +930,7 @@ export default function GolfMockup() {
 
   // Buttons never take focus, so space keeps swinging after a click.
   const keepFocus = { onMouseDown: (e: React.MouseEvent) => e.preventDefault() };
-  const controlSx = { color: INK, border: `1px solid ${LINE}`, borderRadius: 1, minWidth: 44, height: 40, fontFamily: FONT_STACK };
+  const controlSx = { color: INK, border: `1px solid ${LINE}`, borderRadius: 1, minWidth: 44, px: { xs: 1, sm: 2 }, height: 40, fontFamily: FONT_STACK };
   return (
     <Box sx={{ display: "flex", flexDirection: "column", height: "100dvh", bgcolor: PAGE, color: INK, overflow: "hidden" }}>
       <Box ref={wrapRef} sx={{ position: "relative", flex: 1, minHeight: 0 }}>
@@ -911,6 +942,44 @@ export default function GolfMockup() {
           style={{ display: "block", width: "100%", height: "100%", touchAction: "none" }}
         />
         <Box ref={statusRef} aria-live="polite" sx={visuallyHidden} />
+        {mapAt ? (
+          <Box ref={toolsRef} sx={{ position: "absolute", inset: 0, pointerEvents: "none", visibility: "hidden" }}>
+            <ButtonBase
+              aria-label={fullMap ? "Close the full map" : "Open the full map"}
+              disableRipple
+              {...keepFocus}
+              onClick={toggleMap}
+              sx={{ position: "absolute", ...(fullMap ? mapAt.full : mapAt.corner), pointerEvents: "auto", alignItems: "flex-start", justifyContent: fullMap ? "flex-end" : "flex-start", color: MUTED }}
+            >
+              <Box component="span" sx={{ display: "flex", m: 0.5, p: 0.25, borderRadius: 0.5, bgcolor: "rgba(5,8,11,0.8)" }}>
+                {fullMap ? <CloseFullscreenIcon sx={{ fontSize: 14 }} /> : <OpenInFullIcon sx={{ fontSize: 14 }} />}
+              </Box>
+            </ButtonBase>
+            {hole.contour ? (
+              <Button
+                aria-label={`Green slopes: ${slopeWords(slopes)}`}
+                {...keepFocus}
+                onClick={stepSlopes}
+                sx={{
+                  ...controlSx,
+                  position: "absolute",
+                  left: mapAt.corner.left - 54,
+                  top: mapAt.corner.top,
+                  width: 48,
+                  minWidth: 0,
+                  px: 0,
+                  gap: 0.25,
+                  pointerEvents: "auto",
+                  color: slopes.length ? ACCENT : INK,
+                  bgcolor: "rgba(5,8,11,0.75)",
+                  "&:hover": { bgcolor: "rgba(5,8,11,0.9)" },
+                }}
+              >
+                <SlopesFace looks={slopes} />
+              </Button>
+            ) : null}
+          </Box>
+        ) : null}
         <IconButton
           aria-label="Mockup settings"
           onClick={() => setPanelOpen((v) => !v)}
@@ -1014,7 +1083,7 @@ export default function GolfMockup() {
                 </Button>
               </Stack>
               <Typography variant="caption" sx={{ fontFamily: FONT_STACK, color: MUTED }}>
-                Keys: space or tap three times (start, power, accuracy), left and right aim (shift for big steps), up and down club, m map, g green slopes, s sound,
+                Keys: space or tap three times (start, power, accuracy), left and right aim (shift for big steps), up and down club, m or a tap on the map for the full map, g green slopes, s sound,
                 r restart, n new hole, t today, i intro, h this panel. Sound starts with your first key or tap.
               </Typography>
             </Stack>
@@ -1034,15 +1103,7 @@ export default function GolfMockup() {
         <Button aria-label="Shorter club" {...keepFocus} onClick={() => clubBy(1)} sx={controlSx}>
           <ExpandMoreIcon />
         </Button>
-        <Button aria-label="Map" {...keepFocus} aria-pressed={fullMap} onClick={toggleMap} sx={{ ...controlSx, color: fullMap ? ACCENT : controlSx.color }}>
-          <MapOutlinedIcon />
-        </Button>
-        {hole.contour ? (
-          <Button aria-label={`Green slopes: ${slopeWords(slopes)}`} {...keepFocus} onClick={stepSlopes} sx={{ ...controlSx, color: slopes.length ? ACCENT : controlSx.color }}>
-            <TerrainOutlinedIcon />
-          </Button>
-        ) : null}
-        <Button {...keepFocus} onPointerDown={(e) => swingNow(e.timeStamp)} {...onKeys((e) => swingNow(e.timeStamp), false)} sx={{ ...controlSx, px: 3, color: PAGE, bgcolor: ACCENT, "&:hover": { bgcolor: ACCENT } }}>
+        <Button {...keepFocus} onPointerDown={(e) => swingNow(e.timeStamp)} {...onKeys((e) => swingNow(e.timeStamp), false)} sx={{ ...controlSx, px: { xs: 2, sm: 3 }, color: PAGE, bgcolor: ACCENT, "&:hover": { bgcolor: ACCENT } }}>
           Swing
         </Button>
       </Stack>

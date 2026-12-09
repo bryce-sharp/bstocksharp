@@ -11,6 +11,9 @@ import { lightOf, type Light, type Weather } from "./sky";
 
 /** The camera, tuned by eye in the mockup: `fov` is the field of view in degrees, `back` the yards from the camera to the ball, `horizon` the sky line's share of the height, and `curve` how much far ground bends up so it gets more rows. */
 const VIEW = { fov: 30, back: 45, horizon: 0.2, curve: 0.5 };
+/** A laptop screen is about this many text columns per row; `fov` spans that width, so a narrow phone shows the middle of the same view, with the world and the golfer in the same proportion. */
+const WIDE = 1.9;
+const focalFor = (cols: number, rows: number) => (Math.max(cols, rows * WIDE) * CELL_ASPECT) / 2 / Math.tan((VIEW.fov * Math.PI) / 360);
 
 /** Where the ball sits on screen, as a share of the height. */
 const BALL_ROW = 0.86;
@@ -48,7 +51,7 @@ export function makeCamera(hole: Hole, ball: Ball, aim: number, club: number, co
   const s = putt ? { ...VIEW, back: clamp(plannedCarry(hole, ball, PUTTER, 1) * 1.8, 8, VIEW.back) } : VIEW;
   const past = putt ? PUTT_PAST : PAST_HOLE;
   const reach = shotReach(hole, ball, club);
-  const focal = (cols * CELL_ASPECT) / 2 / Math.tan((s.fov * Math.PI) / 360);
+  const focal = focalFor(cols, rows);
   const cy = rows / 2;
   const bend = s.curve / 1000;
   const d = toward(aim);
@@ -79,7 +82,7 @@ export function makeCamera(hole: Hole, ball: Ball, aim: number, club: number, co
 
 /** A camera at `eye` facing `yaw` and tilted down by `pitch`; `horizon` is the first row that can show ground. */
 function cameraAt(eye: Vec3, yaw: number, pitch: number, o: Pick<Camera, "cull" | "range" | "horizon">, cols: number, rows: number): Camera {
-  const focal = (cols * CELL_ASPECT) / 2 / Math.tan((VIEW.fov * Math.PI) / 360);
+  const focal = focalFor(cols, rows);
   const d = toward(yaw);
   const f: Vec3 = [d.x * Math.cos(pitch), d.y * Math.cos(pitch), -Math.sin(pitch)];
   const r: Vec3 = [d.y, -d.x, 0];
