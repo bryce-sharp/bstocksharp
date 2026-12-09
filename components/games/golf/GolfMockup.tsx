@@ -968,8 +968,9 @@ export default function GolfMockup() {
                 sx={{
                   ...controlSx,
                   position: "absolute",
-                  left: mapAt.corner.left - 54,
-                  top: mapAt.corner.top,
+                  // Beside the corner map, or in the full map's top right corner just left of its close mark.
+                  left: fullMap ? mapAt.full.left + mapAt.full.width - 76 : mapAt.corner.left - 54,
+                  top: fullMap ? mapAt.full.top + 4 : mapAt.corner.top,
                   width: 48,
                   minWidth: 0,
                   px: 0,
