@@ -29,16 +29,19 @@ import { audio, audioRunning, holdAudio } from "@/components/games/audio";
 import {
   GREEN_NAMES,
   GREEN_SHAPES,
-  SURFACE_NAMES,
   Surface,
+  TERRAINS,
+  TERRAIN_NAMES,
   dist,
   generateHole,
   generateRange,
   practiceSpot,
   surfaceAt,
+  surfaceName,
   toward,
   withGreen,
   withSky,
+  type Course,
   type GreenShape,
   type Hole,
   type Point,
@@ -221,7 +224,7 @@ function finishShot(g: Game, now: number) {
     ? "In the water: drop, plus one stroke"
     : g.club === PUTTER
       ? `${Math.round(dist(shot.rest, g.hole.pin) * 3)} ft left`
-      : `${shot.tree !== null ? "Off a tree: " : ""}${SURFACE_NAMES[shot.lie]}, ${Math.round(moved)} yd`;
+      : `${shot.tree !== null ? "Off a tree: " : ""}${surfaceName(g.hole, shot.lie)}, ${Math.round(moved)} yd`;
 }
 
 function advance(g: Game) {
@@ -303,6 +306,8 @@ const LANDINGS: Record<SurfaceId, string> = {
   [Surface.Green]: "green",
   [Surface.Sand]: "sand",
   [Surface.Water]: "water",
+  [Surface.Desert]: "sand",
+  [Surface.Deep]: "rough",
 };
 
 const contactOf = (g: Game) =>
@@ -448,7 +453,7 @@ function writeHud(frame: Grid, g: Game, now: number, touch: boolean) {
   const name = `${club.name.toUpperCase()}${punch ? " PUNCH" : isChip(g.hole, g.ball, g.club) ? " CHIP" : ""}`;
   const reach = g.club === PUTTER ? `(4) ${Math.round(full * 3)} FT` : `(4) ${Math.round(full)} YD`;
   const arc = g.club === PUTTER || punch ? "" : `  ${arcOf(club)} ARC`;
-  const lie = SURFACE_NAMES[g.ball.lie].toUpperCase();
+  const lie = surfaceName(g.hole, g.ball.lie).toUpperCase();
   const ground = groundWords(g);
   const word = ground ? `   ${ground.short}` : "";
   // Narrow screens drop the long weather words first, then the arc, so the lie and the weather word both stay.
@@ -508,7 +513,7 @@ function spoken(g: Game, read: Read): string {
   if (g.phase !== "aim") return "";
   const units = (yards: number) => (g.club === PUTTER ? `${Math.round(yards * 3)} feet` : `${Math.round(yards)} yards`);
   const wind = Math.round(Math.hypot(g.hole.wind.x, g.hole.wind.y));
-  const where = `${units(dist(g.ball, g.hole.pin))} to the pin from the ${SURFACE_NAMES[g.ball.lie].toLowerCase()}`;
+  const where = `${units(dist(g.ball, g.hole.pin))} to the pin from the ${surfaceName(g.hole, g.ball.lie).toLowerCase()}`;
   const green = read ? ` The green: ${read.toLowerCase().replace(/\b1 ft\b/g, "1 foot").replaceAll(" ft", " feet")}.` : "";
   return `Stroke ${g.strokes + 1}, ${where}, wind ${wind} miles an hour. ${CLUBS[g.club].name}, a full swing goes ${units(plannedCarry(g.hole, g.ball, g.club, 1))}.${green}`;
 }
@@ -583,6 +588,28 @@ function startSky(): Partial<Conditions> {
   return { ...(time && { time }), ...(weather && { weather }) };
 }
 
+/** A course picked in the panel to try out, from the URL (`terrain`, and `strength` from 0 to 1); null is the day's own. */
+function startCourse(): Course | null {
+  const query = new URLSearchParams(window.location.search);
+  const terrain = TERRAINS.find((t) => t === query.get("terrain"));
+  if (!terrain) return null;
+  const strength = Number.parseFloat(query.get("strength") ?? "");
+  return { terrain, strength: Number.isFinite(strength) ? clamp(strength, 0, 1) : 0 };
+}
+
+/** An island green forced on or off from the URL (`island=1` or `0`); null is the day's own. */
+function startIsland(): boolean | null {
+  const asked = new URLSearchParams(window.location.search).get("island");
+  return asked === "1" ? true : asked === "0" ? false : null;
+}
+
+/** How much fairway a course keeps, from the panel's three choices. */
+const FAIRWAYS: { value: string; label: string }[] = [
+  { value: "0", label: "Full fairway" },
+  { value: "0.5", label: "Islands" },
+  { value: "1", label: "Tee and green" },
+];
+
 /** A green shape from the URL; with no shape the green is flat. */
 function startGreen(): GreenShape | null {
   return GREEN_SHAPES.find((s) => s === new URLSearchParams(window.location.search).get("green")) ?? null;
@@ -630,15 +657,17 @@ export default function GolfMockup() {
   /** Where the corner map and the full map are on screen, so a tap on the map can open or close it and the slopes button can sit beside it. */
   const [mapAt, setMapAt] = React.useState<{ corner: PxBox; full: PxBox } | null>(null);
   const [skyPick, setSkyPick] = React.useState<Partial<Conditions>>(startSky);
+  const [coursePick, setCoursePick] = React.useState<Course | null>(startCourse);
+  const [islandPick, setIslandPick] = React.useState<boolean | null>(startIsland);
   const [soundOn, setSoundOn] = React.useState(true);
   const [green, setGreen] = React.useState<GreenShape | null>(startGreen);
   const [slopes, setSlopes] = React.useState<readonly PlayLook[]>(startSlopes);
   const hole = React.useMemo(() => {
     if (mode === "range") return generateRange();
-    const base = generateHole(seed);
+    const base = generateHole(seed, { course: coursePick ?? undefined, island: islandPick ?? undefined });
     const lit = Object.keys(skyPick).length ? withSky(base, { ...base.sky, ...skyPick }) : base;
     return green ? withGreen(lit, green) : lit;
-  }, [mode, seed, skyPick, green]);
+  }, [mode, seed, skyPick, coursePick, islandPick, green]);
   const game = React.useRef<Game | null>(null);
   const live = React.useRef({ fullMap, slopes });
   const wrapRef = React.useRef<HTMLDivElement>(null);
@@ -1032,6 +1061,43 @@ export default function GolfMockup() {
                   {Object.keys(skyPick).length ? (
                     <Button size="small" variant="text" onClick={() => setSkyPick({})} sx={{ color: ACCENT, alignSelf: "flex-start" }}>
                       Back to the day&apos;s own sky
+                    </Button>
+                  ) : null}
+                  <Typography variant="caption" sx={{ fontFamily: FONT_STACK }}>
+                    Course: {TERRAIN_NAMES[hole.course.terrain].about}
+                  </Typography>
+                  <Choices
+                    label="Course"
+                    items={TERRAINS.map((t) => ({ value: t, label: TERRAIN_NAMES[t].name }))}
+                    value={hole.course.terrain}
+                    onPick={(terrain) => setCoursePick({ ...hole.course, terrain })}
+                  />
+                  <Choices
+                    label="Fairway"
+                    items={FAIRWAYS}
+                    value={FAIRWAYS.find((f) => Number(f.value) === hole.course.strength)?.value ?? ""}
+                    onPick={(v) => setCoursePick({ ...hole.course, strength: Number(v) })}
+                  />
+                  <Choices
+                    label="Island green"
+                    items={[
+                      { value: "on", label: "Island green" },
+                      { value: "off", label: "No island" },
+                    ]}
+                    value={hole.islandGreen ? "on" : "off"}
+                    onPick={(v) => setIslandPick(v === "on")}
+                  />
+                  {coursePick || islandPick !== null ? (
+                    <Button
+                      size="small"
+                      variant="text"
+                      onClick={() => {
+                        setCoursePick(null);
+                        setIslandPick(null);
+                      }}
+                      sx={{ color: ACCENT, alignSelf: "flex-start" }}
+                    >
+                      Back to the day&apos;s own course
                     </Button>
                   ) : null}
                   <Typography variant="caption" sx={{ fontFamily: FONT_STACK }}>

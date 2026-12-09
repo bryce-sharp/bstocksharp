@@ -1,8 +1,8 @@
-import { makeRng } from "@/components/games/daily";
+import { makeRng, type Rng } from "@/components/games/daily";
 import { arrowCell } from "@/components/misc/winter/canvas";
 import { CELL_ASPECT, Grid, SPACE, clamp, mix, noise1, noise2, paintSpruce, scale, type Rgb, type SpruceLook } from "@/components/misc/winter/paint";
 import { figureCells, type FigureCell, type FigureDef } from "@/components/misc/winter/figures";
-import { Surface, dist, groundAt, heading, heightAt, inBlob, nearest, pointAlong, slopeAt, toward, treeReach, underTree, type Contour, type Hole, type Point, type SurfaceId } from "./course";
+import { Surface, dist, groundAt, heading, heightAt, inBlob, nearest, pointAlong, slopeAt, toward, treeReach, underTree, wildOf, type Contour, type Hole, type Point, type SurfaceId, type Terrain, type Tree } from "./course";
 import { BALL_CELL } from "./golfers";
 import { PUTTER, SAMPLE_HZ, plannedCarry, quarterCarries, shotReach, type Ball, type Sample } from "./shot";
 import { lightOf, type Light, type Weather } from "./sky";
@@ -167,22 +167,48 @@ export function project(cam: Camera, x: number, y: number, z: number): { col: nu
 }
 
 const PINE: Rgb = [0.18, 0.42, 0.26];
+const CACTUS: Rgb = [0.26, 0.4, 0.3];
+const MESA: Rgb = [0.6, 0.34, 0.22];
+const PALM: Rgb = [0.24, 0.44, 0.24];
+const TRUNK: Rgb = [0.42, 0.32, 0.2];
+/** What grows or breaks where water meets land: reeds on a lake, surf on the coast, in about `share` of those cells. */
+const SHORE: Partial<Record<Terrain, { ch: string; color: Rgb; share: number }>> = {
+  lakes: { ch: "i", color: [0.62, 0.64, 0.34], share: 0.5 },
+  coastal: { ch: "~", color: [0.96, 0.96, 0.94], share: 0.8 },
+};
+const KINDS = Object.keys(Surface).length;
 const lit = (c: Rgb, t: Rgb): Rgb => [c[0] * t[0], c[1] * t[1], c[2] * t[2]];
 const WHITE: Rgb = [0.96, 0.96, 0.94];
 const FLAG: Rgb = [1, 0.84, 0.2];
 export const AIM: Rgb = [1, 0.92, 0.55];
 
-type Look = { color: Rgb; chars: string };
-/** Each surface's color and characters, darkest first; the characters keep surfaces apart without relying on color. */
+/** A surface's color, its characters in the 3D view (darkest first) and on the map, and the map's color when it differs. */
+type Look = { color: Rgb; chars: string; map: string; mapColor?: Rgb };
+/** Each surface's look; the characters keep surfaces apart without relying on color. */
 const LOOKS: Record<SurfaceId, Look> = {
-  [Surface.Trees]: { color: [0.2, 0.36, 0.16], chars: ".,:;" },
-  [Surface.Rough]: { color: [0.28, 0.54, 0.22], chars: ",;:\"" },
-  [Surface.Fairway]: { color: [0.4, 0.72, 0.3], chars: "-=" },
-  [Surface.Tee]: { color: [0.46, 0.78, 0.34], chars: "=" },
-  [Surface.Fringe]: { color: [0.42, 0.74, 0.32], chars: "+" },
-  [Surface.Green]: { color: [0.52, 0.86, 0.4], chars: "_" },
-  [Surface.Sand]: { color: [0.94, 0.86, 0.64], chars: "*%%" },
-  [Surface.Water]: { color: [0.3, 0.52, 0.86], chars: "-~" },
+  [Surface.Trees]: { color: [0.2, 0.36, 0.16], chars: ".,:;", map: "^", mapColor: scale(PINE, 0.9) },
+  [Surface.Rough]: { color: [0.28, 0.54, 0.22], chars: ",;:\"", map: '"' },
+  [Surface.Fairway]: { color: [0.4, 0.72, 0.3], chars: "-=", map: "=" },
+  [Surface.Tee]: { color: [0.46, 0.78, 0.34], chars: "=", map: "#" },
+  [Surface.Fringe]: { color: [0.42, 0.74, 0.32], chars: "+", map: "+" },
+  [Surface.Green]: { color: [0.52, 0.86, 0.4], chars: "_", map: "@" },
+  [Surface.Sand]: { color: [0.94, 0.86, 0.64], chars: "*%%", map: "%" },
+  [Surface.Water]: { color: [0.3, 0.52, 0.86], chars: "-~", map: "~" },
+  [Surface.Desert]: { color: [0.8, 0.64, 0.42], chars: ".:'", map: "." },
+  [Surface.Deep]: { color: [0.46, 0.5, 0.26], chars: "/|\\", map: "w" },
+};
+/** Each terrain's looks: the desert's scrub, where parkland has trees, is dry brush with its own characters. */
+const TERRAIN_LOOKS: Record<Terrain, Record<SurfaceId, Look>> = {
+  parkland: LOOKS,
+  lakes: LOOKS,
+  coastal: { ...LOOKS, [Surface.Desert]: { color: [0.92, 0.84, 0.64], chars: ".:'", map: "." } },
+  desert: { ...LOOKS, [Surface.Trees]: { color: [0.46, 0.4, 0.26], chars: ",;v", map: "v" } },
+};
+/** The mark for a tree that stands in play, on the map and in the side view. */
+const TREE_MARK: Record<Tree["kind"], { map: string; top: string; body: string; color: Rgb }> = {
+  pine: { map: "A", top: "^", body: "A", color: scale(PINE, 1.5) },
+  cactus: { map: "Y", top: "Y", body: "|", color: scale(CACTUS, 1.5) },
+  palm: { map: "T", top: "T", body: "|", color: scale(PALM, 1.5) },
 };
 
 /** How lit a spot of ground is, 0 to 1: mowing stripes, tufts and ripples. */
@@ -198,6 +224,10 @@ function shade(surface: SurfaceId, along: number, x: number, y: number): number 
       return 0.6 + 0.15 * noise2(x * 0.25, y * 0.25);
     case Surface.Sand:
       return 0.55 + 0.45 * noise2(x * 2.1, y * 2.1);
+    case Surface.Desert:
+      return 0.3 + 0.65 * noise2(x * 0.5 + y * 0.2, y * 1.4 - x * 0.3);
+    case Surface.Deep:
+      return 0.2 + 0.75 * noise2(x * 1.2, y * 0.7);
     default:
       return 0.5 + 0.5 * noise2(x * 0.6, y * 0.6);
   }
@@ -315,7 +345,10 @@ export function renderView(hole: Hole, cam: Camera, rays = 2, looks: readonly Sl
   const grid = new Grid(cols, rows);
   const water: number[] = [];
   const groundTop = new Int16Array(cols).fill(rows);
-  const counts = new Uint8Array(8);
+  const counts = new Uint8Array(KINDS);
+  const looks3d = TERRAIN_LOOKS[hole.course.terrain];
+  const edge = SHORE[hole.course.terrain];
+  const seaward = new Uint8Array(cols);
   const first = Math.max(0, Math.floor(Math.min(cam.horizon, rows * 0.2) - 2));
   for (let row = first; row < rows; row++) {
     for (let col = 0; col < cols; col++) {
@@ -339,7 +372,7 @@ export function renderView(hole: Hole, cam: Camera, rays = 2, looks: readonly Sl
           const fog = clamp((Math.hypot(gx - eye[0], gy - eye[1]) - light.fogFrom) / 520, 0, 1) ** 0.7 * light.fog;
           const l = shade(g.surface, g.along, gx, gy);
           // Far ground turns grey and a little dimmer, never brighter than near grass, so distance reads softly on the dark screen.
-          let c = scale(mix(lit(scale(LOOKS[g.surface].color, 0.75 + 0.45 * l), light.tint), light.haze, fog), 1 - 0.35 * fog);
+          let c = scale(mix(lit(scale(looks3d[g.surface].color, 0.75 + 0.45 * l), light.tint), light.haze, fog), 1 - 0.35 * fog);
           if ((depth || lines) && onGreen(g.surface)) {
             const z = heightAt(hole, gx, gy);
             if (depth) c = scale(c, depthShade(z, depth));
@@ -353,13 +386,17 @@ export function renderView(hole: Hole, cam: Camera, rays = 2, looks: readonly Sl
         }
       }
       if (hits * 2 < rays * rays) continue;
-      if (row < groundTop[col]) groundTop[col] = row;
       let surface: SurfaceId = Surface.Trees;
-      for (let s = 1; s < 8; s++) if (counts[s] > counts[surface]) surface = s as SurfaceId;
-      const chars = LOOKS[surface].chars;
+      for (let s = 1; s < KINDS; s++) if (counts[s] > counts[surface]) surface = s as SurfaceId;
+      if (row < groundTop[col]) {
+        groundTop[col] = row;
+        seaward[col] = surface === Surface.Water ? 1 : 0;
+      }
+      const chars = looks3d[surface].chars;
       const ch = chars[clamp(Math.floor((bright / hits) * chars.length), 0, chars.length - 1)];
-      grid.put(col, row, ch, scale(sum, 1 / hits));
-      if (surface === Surface.Water) water.push(row * cols + col);
+      const shore = edge && surface === Surface.Water && counts[Surface.Water] < hits && hash(col, row) < edge.share;
+      grid.put(col, row, shore ? edge.ch : ch, shore ? mix(scale(sum, 1 / hits), lit(edge.color, light.tint), 0.6) : scale(sum, 1 / hits));
+      if (surface === Surface.Water && !shore) water.push(row * cols + col);
       if (lines && onGreen(surface) && Math.floor(low / CONTOUR_STEP) !== Math.floor(high / CONTOUR_STEP)) {
         const p = groundPoint(cam, col + 0.5, row + 0.5);
         const mark = p && slopeMark(cam, hole, p, true);
@@ -395,6 +432,15 @@ export function renderView(hole: Hole, cam: Camera, rays = 2, looks: readonly Sl
     if (col < -40 || col > cols + 40) continue;
     const h = base.row - top.row;
     const depth = clamp(1.08 - base.depth / 420, 0.22, 1);
+    const far = (c: Rgb) => scale(mix(light.haze, c, depth), 0.7 + 0.5 * depth);
+    if (t.kind === "cactus") {
+      paintCactus(grid, taken, col, Math.round(base.row), h, far(CACTUS), makeRng(`tree:${t.seed}`));
+      continue;
+    }
+    if (t.kind === "palm") {
+      paintPalm(grid, taken, col, Math.round(base.row), h, far(TRUNK), far(PALM), makeRng(`tree:${t.seed}`));
+      continue;
+    }
     if (h >= 9) {
       paintSpruce(grid, makeRng(`tree:${t.seed}`), col, Math.round(base.row), Math.round(h), depth, taken, pineLook);
       continue;
@@ -410,20 +456,9 @@ export function renderView(hole: Hole, cam: Camera, rays = 2, looks: readonly Sl
   }
 
   const colAngle = Float32Array.from({ length: cols }, (_, col) => cam.yaw + Math.atan(((col + 0.5 - cx) * CELL_ASPECT) / focal));
-  const hill = scale(mix(light.haze, lit([0.16, 0.3, 0.3], light.tint), 0.45), 0.75);
-  for (let col = 0; col < cols; col++) {
-    const a = colAngle[col];
-    const n = 0.55 * noise1(a * 4 + 7) + 0.3 * noise1(a * 9 + 50) + 0.15 * noise1(a * 21 + 90);
-    const foot = groundTop[col];
-    const ridge = foot - focal * Math.tan(0.11 * clamp(n - 0.15, 0, 1));
-    for (let y = Math.max(0, Math.floor(ridge)); y < foot; y++) {
-      const i = y * cols + col;
-      if (grid.ch[i] !== SPACE || taken[i]) continue;
-      const tip = y === Math.floor(ridge);
-      grid.put(col, y, tip ? "^" : noise2(col * 0.8, y * 1.3) > 0.5 ? ":" : ".", scale(hill, tip ? 1.1 : 0.8 + 0.2 * noise2(col, y)));
-      taken[i] = 1;
-    }
-  }
+  if (hole.course.terrain === "desert") paintMesas(grid, taken, colAngle, groundTop, focal, scale(mix(light.haze, lit(MESA, light.tint), 0.7), 0.95));
+  else if (hole.sea) paintHills(grid, taken, colAngle, groundTop, focal, scale(mix(light.haze, lit([0.5, 0.48, 0.32], light.tint), 0.5), 0.8), 0.05, seaward);
+  else paintHills(grid, taken, colAngle, groundTop, focal, scale(mix(light.haze, lit([0.16, 0.3, 0.3], light.tint), 0.45), 0.75));
   // The sun or moon hangs within 40 degrees of the line from tee to pin, so it is usually in view from the tee.
   const orb = heading(hole.tee, hole.pin) + (hole.shift / 100 - 0.5) * 1.4;
   // Only open water ripples; a tree standing in front of it keeps its own characters.
@@ -523,6 +558,138 @@ function drawWeather(frame: Grid, weather: Weather, across: number, time: number
       const y = Math.floor(hash(i, 2) * rows + Math.sin(time * 2 + i) * 0.6);
       for (let k = 0; k < 2 + Math.floor(hash(i, 4) * 3); k++) frame.put(x - k * dir, y, k ? "-" : "~", scale([0.78, 0.84, 0.8], 0.75 - k * 0.12));
     }
+  }
+}
+
+/** Low hills along the horizon, behind the trees, rising up to `rise` radians; none where `open` marks the ground at the horizon as water, so the sea runs out to the sky. */
+function paintHills(grid: Grid, taken: Uint8Array, colAngle: Float32Array, groundTop: Int16Array, focal: number, hill: Rgb, rise = 0.11, open: Uint8Array | null = null) {
+  for (let col = 0; col < grid.cols; col++) {
+    if (open?.[col]) continue;
+    const a = colAngle[col];
+    const n = 0.55 * noise1(a * 4 + 7) + 0.3 * noise1(a * 9 + 50) + 0.15 * noise1(a * 21 + 90);
+    const foot = groundTop[col];
+    const ridge = foot - focal * Math.tan(rise * clamp(n - 0.15, 0, 1));
+    for (let y = Math.max(0, Math.floor(ridge)); y < foot; y++) {
+      const i = y * grid.cols + col;
+      if (grid.ch[i] !== SPACE || taken[i]) continue;
+      const tip = y === Math.floor(ridge);
+      grid.put(col, y, tip ? "^" : noise2(col * 0.8, y * 1.3) > 0.5 ? ":" : ".", scale(hill, tip ? 1.1 : 0.8 + 0.2 * noise2(col, y)));
+      taken[i] = 1;
+    }
+  }
+}
+
+/** Flat-topped mesas with steep sides and banded rock along the horizon, over low dunes. */
+function paintMesas(grid: Grid, taken: Uint8Array, colAngle: Float32Array, groundTop: Int16Array, focal: number, rock: Rgb) {
+  const { cols } = grid;
+  const tops = Int16Array.from({ length: cols }, (_, col) => {
+    const a = colAngle[col];
+    const n = 0.6 * noise1(a * 8 + 7) + 0.4 * noise1(a * 17 + 50);
+    // Each stretch of sky about 7 degrees wide has one height, so a mesa's top stays flat or takes one step.
+    const plateau = clamp((n - 0.6) * 18, 0, 1) * (0.5 + 0.5 * noise1(Math.round(a * 8 + 7) * 1.37));
+    const dunes = 0.15 * noise1(a * 25 + 90);
+    return Math.round(groundTop[col] - focal * Math.tan(0.045 * Math.max(plateau, dunes)));
+  });
+  for (let col = 0; col < cols; col++) {
+    const top = Math.max(0, tops[col]);
+    const left = tops[col - 1] ?? top;
+    const right = tops[col + 1] ?? top;
+    for (let y = top; y < groundTop[col]; y++) {
+      const i = y * cols + col;
+      if (grid.ch[i] !== SPACE || taken[i]) continue;
+      const band = y % 3 === 0;
+      const ch = y === top ? (left > top && right > top ? "^" : left > top ? "/" : right > top ? "\\" : "_") : y < left || y < right ? "|" : band ? ":" : ".";
+      grid.put(col, y, ch, scale(rock, y === top ? 1.1 : band ? 0.8 : 0.95));
+      taken[i] = 1;
+    }
+  }
+}
+
+/** A saguaro: a ribbed trunk with one or two arms that bend up, lit on the left; a far one is a "Y". */
+function paintCactus(grid: Grid, taken: Uint8Array, x: number, base: number, h: number, c: Rgb, rng: Rng) {
+  const tall = Math.max(1, Math.round(h));
+  const cells = new Map<number, string>();
+  const put = (dx: number, k: number, ch: string) => cells.set(k * 1000 + dx + 500, ch);
+  if (tall <= 3) {
+    put(0, 0, "Y");
+    for (let k = 1; k < tall; k++) put(0, k, "|");
+  } else {
+    const trunk = tall < 8 ? 1 : tall < 16 ? 2 : 3;
+    const arm = Math.max(1, trunk - 1);
+    const left = -Math.floor((trunk - 1) / 2);
+    const right = left + trunk - 1;
+    const caps = ["n", "()", ".-."];
+    const column = (x0: number, w: number, k0: number, k1: number) => {
+      for (let j = 0; j < w; j++) put(x0 + j, k0, caps[w - 1][j]);
+      for (let k = k0 + 1; k <= k1; k++) for (let j = 0; j < w; j++) put(x0 + j, k, w > 2 && j > 0 && j < w - 1 ? ":" : "|");
+    };
+    column(left, trunk, 0, tall - 1);
+    const sides = rng.next() < 0.5 ? [-1, 1] : [1, -1];
+    const arms = tall < 8 || rng.next() < 0.2 ? 1 : 2;
+    for (let a = 0; a < arms; a++) {
+      const side = sides[a];
+      const elbow = Math.max(2, tall - 1 - Math.round(tall * (0.3 + rng.next() * 0.15) + a * tall * 0.1));
+      const top = Math.max(1, Math.min(elbow - 1, Math.round(elbow - tall * (0.22 + rng.next() * 0.14))));
+      const gap = tall < 8 ? 1 : 1 + Math.round(rng.next());
+      const ax = side < 0 ? left - gap - arm : right + gap + 1;
+      column(ax, arm, top, elbow);
+      for (let j = side < 0 ? ax : right + 1; j <= (side < 0 ? left - 1 : ax + arm - 1); j++) put(j, elbow, "_");
+      put(side < 0 ? ax : ax + arm - 1, elbow, side < 0 ? "\\" : "/");
+    }
+  }
+  for (const [key, ch] of cells) {
+    const dx = (key % 1000) - 500;
+    const row = base - tall + Math.floor(key / 1000);
+    const i = row * grid.cols + x + dx;
+    if (!grid.inside(x + dx, row) || taken[i]) continue;
+    grid.put(x + dx, row, ch, scale(c, !cells.has(key - 1) ? 1.15 : !cells.has(key + 1) ? 0.8 : 1));
+    taken[i] = 1;
+  }
+}
+
+/** A palm: a ringed trunk that curves to one side as it rises, under a crown of drooping fronds with coconuts; a far one is a "T". */
+function paintPalm(grid: Grid, taken: Uint8Array, x: number, base: number, h: number, trunk: Rgb, leaves: Rgb, rng: Rng) {
+  const tall = Math.max(1, Math.round(h));
+  const cells = new Map<number, [string, Rgb]>();
+  const put = (dx: number, k: number, ch: string, c: Rgb) => cells.set(k * 1000 + dx + 500, [ch, c]);
+  if (tall <= 3) {
+    put(0, 0, "T", leaves);
+    for (let k = 1; k < tall; k++) put(0, k, "|", trunk);
+  } else {
+    const crown = tall < 7 ? 1 : 2;
+    const lean = Math.round((rng.next() - 0.5) * tall * 0.35);
+    let prev = 0;
+    for (let k = tall - 1; k >= crown; k--) {
+      const u = (tall - 1 - k) / Math.max(1, tall - 1 - crown);
+      const dx = Math.round(lean * u * u);
+      put(dx, k, dx !== prev ? (lean > 0 ? "/" : "\\") : k % 2 ? ")" : "(", trunk);
+      prev = dx;
+    }
+    put(lean - 1, 0, "\\", leaves);
+    put(lean, 0, "|", leaves);
+    put(lean + 1, 0, "/", leaves);
+    if (crown === 1) {
+      put(lean - 2, 0, "_", leaves);
+      put(lean + 2, 0, "_", leaves);
+    } else {
+      const reach = Math.max(2, Math.round(tall * 0.45));
+      for (let d = 2; d <= reach; d++) {
+        const droop = d > reach * 0.6 ? 1 : 0;
+        put(lean - d, droop, d === reach ? "/" : droop ? "'" : "_", leaves);
+        put(lean + d, droop, d === reach ? "\\" : droop ? "'" : "_", leaves);
+      }
+      put(lean - 1, 1, "/", leaves);
+      put(lean, 1, "@", trunk);
+      put(lean + 1, 1, "\\", leaves);
+    }
+  }
+  for (const [key, [ch, c]] of cells) {
+    const dx = (key % 1000) - 500;
+    const row = base - tall + Math.floor(key / 1000);
+    const i = row * grid.cols + x + dx;
+    if (!grid.inside(x + dx, row) || taken[i]) continue;
+    grid.put(x + dx, row, ch, scale(c, !cells.has(key - 1) ? 1.15 : !cells.has(key + 1) ? 0.8 : 1));
+    taken[i] = 1;
   }
 }
 
@@ -685,7 +852,8 @@ export function drawSide(
     const base = cell({ ...t, z: 0 });
     const top = cell({ ...t, z: t.height });
     if (base.col >= x0 + w) continue;
-    for (let y = ground - 1; y >= Math.max(y0, Math.round(top.row)); y--) put(frame, base.col, y, y === Math.round(top.row) ? "^" : "A", scale(PINE, 1.5));
+    const mark = TREE_MARK[t.kind];
+    for (let y = ground - 1; y >= Math.max(y0, Math.round(top.row)); y--) put(frame, base.col, y, y === Math.round(top.row) ? mark.top : mark.body, mark.color);
   }
   const trace = (samples: Sample[], upTo: number, c: Rgb) => {
     for (let k = 1; k <= upTo; k++) {
@@ -775,17 +943,6 @@ export function text(grid: Grid, x: number, y: number, s: string, c: Rgb) {
 /** The hole seen from above. */
 export type MapView = { grid: Grid; toCell: (p: Point) => { col: number; row: number } };
 
-const MAP_CHARS: Record<SurfaceId, string> = {
-  [Surface.Trees]: "^",
-  [Surface.Rough]: '"',
-  [Surface.Fairway]: "=",
-  [Surface.Tee]: "#",
-  [Surface.Fringe]: "+",
-  [Surface.Green]: "@",
-  [Surface.Sand]: "%",
-  [Surface.Water]: "~",
-};
-
 /** The map never shows less than this many yards up and down, so a short putt still has some green around it. */
 const MAP_MIN_SPAN = 16;
 
@@ -867,7 +1024,8 @@ export function renderMap(hole: Hole, cols: number, rows: number, from: Point, f
     const b = midF + (rows / 2 - row) * yards;
     return { x: r.x * a + f.x * b, y: r.y * a + f.y * b };
   };
-  const counts = new Uint8Array(8);
+  const counts = new Uint8Array(KINDS);
+  const terrain = TERRAIN_LOOKS[hole.course.terrain];
   const depth = hole.contour && looks.includes("shade") ? hole.contour : null;
   const lines = hole.contour !== null && looks.includes("lines");
   const arrows = hole.contour !== null && looks.includes("arrows");
@@ -889,8 +1047,8 @@ export function renderMap(hole: Hole, cols: number, rows: number, from: Point, f
         }
       }
       let surface: SurfaceId = Surface.Trees;
-      for (let s = 1; s < 8; s++) if (counts[s] > counts[surface]) surface = s as SurfaceId;
-      const c = LOOKS[surface].color;
+      for (let s = 1; s < KINDS; s++) if (counts[s] > counts[surface]) surface = s as SurfaceId;
+      const look = terrain[surface];
       const mid = toWorld(col + 0.5, row + 0.5);
       const green = onGreen(surface);
       const grade = green && (lines || arrows) ? slopeAt(hole, mid.x, mid.y) : null;
@@ -902,7 +1060,7 @@ export function renderMap(hole: Hole, cols: number, rows: number, from: Point, f
         grid.put(col, row, arrowFor({ x: -grade.x, y: -grade.y }, heading(from, hole.pin)), markColor(steep, light.tint));
       } else {
         const shaded = depth && green ? depthShade(heightAt(hole, mid.x, mid.y), depth) : 1;
-        grid.put(col, row, MAP_CHARS[surface], surface === Surface.Trees ? scale(PINE, 0.9) : scale(c, 0.85 * shaded));
+        grid.put(col, row, look.map, look.mapColor ?? scale(look.color, 0.85 * shaded));
       }
     }
   }
@@ -913,9 +1071,9 @@ export function renderMap(hole: Hole, cols: number, rows: number, from: Point, f
   };
   // A tree standing out in the rough or the fairway is one a shot must play around, so it gets its own mark.
   for (const t of hole.trees) {
-    if (groundAt(hole, t.x, t.y).surface === Surface.Trees) continue;
+    if (groundAt(hole, t.x, t.y).surface === wildOf(hole)) continue;
     const cell = toCell(t);
-    if (grid.inside(Math.floor(cell.col), Math.floor(cell.row))) grid.put(Math.floor(cell.col), Math.floor(cell.row), "A", scale(PINE, 1.5));
+    if (grid.inside(Math.floor(cell.col), Math.floor(cell.row))) grid.put(Math.floor(cell.col), Math.floor(cell.row), TREE_MARK[t.kind].map, TREE_MARK[t.kind].color);
   }
   return { grid, toCell };
 }

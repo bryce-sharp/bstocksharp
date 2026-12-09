@@ -4,7 +4,7 @@ import { RANGE_SKY, pickConditions, windSpeed, type Conditions } from "./sky";
 
 // One hole of golf, in yards: x runs to the right of the tee and y down the hole, so the tee faces +y.
 
-export const Surface = { Trees: 0, Rough: 1, Fairway: 2, Tee: 3, Fringe: 4, Green: 5, Sand: 6, Water: 7 } as const;
+export const Surface = { Trees: 0, Rough: 1, Fairway: 2, Tee: 3, Fringe: 4, Green: 5, Sand: 6, Water: 7, Desert: 8, Deep: 9 } as const;
 export type SurfaceId = (typeof Surface)[keyof typeof Surface];
 export const SURFACE_NAMES: Record<SurfaceId, string> = {
   [Surface.Trees]: "Trees",
@@ -15,12 +15,46 @@ export const SURFACE_NAMES: Record<SurfaceId, string> = {
   [Surface.Green]: "Green",
   [Surface.Sand]: "Bunker",
   [Surface.Water]: "Water",
+  [Surface.Desert]: "Desert",
+  [Surface.Deep]: "Deep grass",
 };
+
+/** The land a course is built on; each one changes the ground, the scenery and how the ball sits. */
+export const TERRAINS = ["parkland", "desert", "lakes", "coastal"] as const;
+export type Terrain = (typeof TERRAINS)[number];
+export const TERRAIN_NAMES: Record<Terrain, { name: string; about: string }> = {
+  parkland: { name: "Parkland", about: "Fairway and rough, lined with pines." },
+  desert: { name: "Desert", about: "Sand everywhere but the grass. A ball on the sand does not roll." },
+  lakes: { name: "Lakes", about: "Water between islands of grass. Hop from island to island to an island green." },
+  coastal: { name: "Coastal", about: "The ocean along one side, a beach, palms, and deep dune grass instead of woods." },
+};
+/** A course's terrain, and how hard it plays from 0 to 1: 0 keeps the whole fairway, and 1 keeps only the tee and the green, with the terrain's own ground (rough, sand or water) between them; a lake course always keeps small islands. */
+export type Course = { terrain: Terrain; strength: number };
+export const PARKLAND: Course = { terrain: "parkland", strength: 0 };
+
+/** The day's course, the same for everyone. */
+export function pickCourse(seed: string): Course {
+  const rng = makeRng(`golf-course:${seed}`);
+  const roll = rng.next();
+  if (roll < 0.15) return { terrain: "desert", strength: rng.pick([0, 0.5, 0.5, 0.5, 1]) };
+  if (roll < 0.3) return { terrain: "lakes", strength: rng.pick([0, 0.5, 0.5, 1]) };
+  if (roll < 0.45) return { terrain: "coastal", strength: rng.pick([0, 0, 0.5]) };
+  return PARKLAND;
+}
+
+const RENAMED: Record<Terrain, Partial<Record<SurfaceId, string>>> = {
+  parkland: {},
+  desert: { [Surface.Trees]: "Scrub" },
+  lakes: {},
+  coastal: { [Surface.Desert]: "Beach" },
+};
+/** What a surface is called on this hole's terrain. */
+export const surfaceName = (h: Hole, s: SurfaceId) => RENAMED[h.course.terrain][s] ?? SURFACE_NAMES[s];
 
 export type Point = { x: number; y: number };
 /** An ellipse turned to `angle` (radians from +y toward +x): `rx` across it, `ry` along it, its edge made uneven by `wobble`. */
 export type Blob = Point & { rx: number; ry: number; angle: number; wobble: number };
-export type Tree = Point & { height: number; seed: number };
+export type Tree = Point & { height: number; seed: number; kind: "pine" | "cactus" | "palm" };
 
 /** One part of a green's shape, in yards from the green's middle; the parts add up to its height. */
 export type ContourPart =
@@ -49,8 +83,9 @@ export type Contour = { shape: GreenShape; parts: ContourPart[]; low: number; hi
 export type Hole = {
   seed: string;
   par: 3 | 4 | 5;
-  /** The hole's shape and hazards in words, such as "SHARP DOGLEG LEFT, CREEK". */
+  /** The hole's terrain, shape and hazards in words, such as "DESERT, SHARP DOGLEG LEFT, CREEK"; a parkland hole leaves out its terrain. */
   style: string;
+  course: Course;
   /** The day's time and weather; the weather sets how hard `wind` blows. */
   sky: Conditions;
   /** Yards along the middle of the hole, from the tee to the middle of the green. */
@@ -60,6 +95,10 @@ export type Hole = {
   green: Blob;
   /** The green's slopes; null is a flat green. */
   contour: Contour | null;
+  /** True when water surrounds the green and its collar. */
+  islandGreen: boolean;
+  /** The side the ocean is on, looking down the hole from the tee (1 is right), or 0 with no ocean. */
+  sea: -1 | 0 | 1;
   bunkers: Blob[];
   ponds: Blob[];
   /** Miles per hour, in the hole's axes. */
@@ -70,13 +109,15 @@ export type Hole = {
   /** The middle line, every few yards, a little past both ends; `along` is each point's yards from the tee. */
   path: Point[];
   along: number[];
-  fairway: { from: number; to: number; half: number };
+  /** Where along the hole the fairway runs and its half width, or, on an island course, the islands of fairway. */
+  fairway: { spans: Span[]; half: number; islands: Blob[] };
   /** Offsets the noise, so every hole's edges differ. */
   shift: number;
   /** Path segments near each square of the course, for fast lookups. */
   buckets: Map<number, number[]>;
 };
 
+export type Span = { from: number; to: number };
 export type Ground = { surface: SurfaceId; along: number; dist: number };
 
 const STEP = 3;
@@ -84,6 +125,9 @@ const BUCKET = 24;
 const REACH = 95;
 const FRINGE = 2.2;
 const TEE_HALF = 3.5;
+/** Yards of rough around an island green's fringe, and around each island of fairway. */
+const COLLAR = 4;
+const RING = 7;
 
 export const dist = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
 export const heading = (a: Point, b: Point) => Math.atan2(b.x - a.x, b.y - a.y);
@@ -94,6 +138,9 @@ const bucketKey = (bx: number, by: number) => (bx + 1000) * 4000 + by + 1000;
 export function inBlob(b: Blob, x: number, y: number, grow = 0): boolean {
   const dx = x - b.x;
   const dy = y - b.y;
+  // The wobble never pushes the edge past half again the larger radius.
+  const far = (Math.max(b.rx, b.ry) + grow) * 1.5;
+  if (dx > far || dx < -far || dy > far || dy < -far) return false;
   const s = Math.sin(b.angle);
   const c = Math.cos(b.angle);
   const u = (dx * c - dy * s) / (b.rx + grow);
@@ -102,12 +149,13 @@ export function inBlob(b: Blob, x: number, y: number, grow = 0): boolean {
   return u * u + v * v < edge * edge;
 }
 
-/** How far the middle line is, and how far along the hole that nearest point sits; far from the line the distance is Infinity. */
-export function nearest(h: Hole, x: number, y: number): { dist: number; along: number } {
+/** How far the middle line is, how far along the hole that nearest point sits, and its side (1 is right, looking down the hole); far from the line the distance is Infinity. */
+export function nearest(h: Hole, x: number, y: number): { dist: number; along: number; side: number } {
   const list = h.buckets.get(bucketKey(Math.floor(x / BUCKET), Math.floor(y / BUCKET)));
-  if (!list) return { dist: Infinity, along: 0 };
+  if (!list) return { dist: Infinity, along: 0, side: 0 };
   let best = Infinity;
   let along = 0;
+  let side = 0;
   for (const i of list) {
     const a = h.path[i];
     const b = h.path[i + 1];
@@ -120,16 +168,19 @@ export function nearest(h: Hole, x: number, y: number): { dist: number; along: n
     if (d < best) {
       best = d;
       along = h.along[i] + (h.along[i + 1] - h.along[i]) * t;
+      side = (x - a.x) * ey - (y - a.y) * ex < 0 ? -1 : 1;
     }
   }
-  return { dist: Math.sqrt(best), along };
+  return { dist: Math.sqrt(best), along, side };
 }
 
-function fairwayHalf(h: Hole, along: number, x: number, y: number): number {
-  const { from, to, half } = h.fairway;
-  if (along < from || along > to) return 0;
-  const ends = clamp(Math.min(along - from, to - along) / 14, 0, 1);
-  return (half * (0.82 + 0.36 * noise1(along * 0.015 + h.shift)) + 3 * (noise2(x * 0.08 + h.shift, y * 0.08) - 0.5)) * Math.sqrt(ends);
+/** Half the fairway's width here, or of the fairway grown by `grow` yards all around. */
+function fairwayHalf(h: Hole, along: number, x: number, y: number, grow = 0): number {
+  const { half } = h.fairway;
+  const span = h.fairway.spans.find((s) => along >= s.from - grow && along <= s.to + grow);
+  if (!span) return 0;
+  const ends = clamp(Math.min(along - span.from + grow, span.to + grow - along) / 14, 0, 1);
+  return (half * (0.82 + 0.36 * noise1(along * 0.015 + h.shift)) + 3 * (noise2(x * 0.08 + h.shift, y * 0.08) - 0.5) + grow) * Math.sqrt(ends);
 }
 
 /** Half the width of the cut grass, fairway and rough together; trees grow beyond it. */
@@ -137,18 +188,51 @@ function corridor(h: Hole, along: number, x: number, y: number): number {
   return h.fairway.half + 15 + 10 * noise1(along * 0.02 + h.shift + 40) + 4 * (noise2(x * 0.06 + h.shift, y * 0.06 + 9) - 0.5);
 }
 
+/** Yards from the middle line to the water's edge on a coastal hole, and the beach's width inside it. */
+const shoreAt = (h: Hole, along: number) => h.fairway.half * 1.15 + 4 + 16 * noise1(along * 0.012 + h.shift + 70);
+const beachAt = (h: Hole, along: number) => 5 + 8 * noise1(along * 0.03 + h.shift + 20);
+
+/** Far from the hole, the ocean covers the sea's side of the line from the tee to the green. */
+function farSea(h: Hole, x: number, y: number): boolean {
+  const ex = h.green.x - h.tee.x;
+  const ey = h.green.y - h.tee.y;
+  return ((x - h.tee.x) * ey - (y - h.tee.y) * ex < 0 ? -1 : 1) === h.sea;
+}
+
+/** The ground past the corridor of play: woods, or deep dune grass on a coastal hole. */
+export const wildOf = (h: Hole): SurfaceId => (h.sea ? Surface.Deep : Surface.Trees);
+
 export function groundAt(h: Hole, x: number, y: number): Ground {
   const near = nearest(h, x, y);
   const at = (surface: SurfaceId): Ground => ({ surface, along: near.along, dist: near.dist });
   if (inBlob(h.green, x, y)) return at(Surface.Green);
   for (const b of h.bunkers) if (inBlob(b, x, y)) return at(Surface.Sand);
   if (inBlob(h.green, x, y, FRINGE)) return at(Surface.Fringe);
+  const desert = h.course.terrain === "desert";
+  const lakes = h.course.terrain === "lakes";
+  // On an island course the tee, every island and the green sit in a ring of rough, and the gaps between them are the terrain's hazard.
+  const islandCourse = h.course.strength > 0;
+  if ((h.islandGreen || islandCourse) && inBlob(h.green, x, y, FRINGE + COLLAR)) return at(Surface.Rough);
   for (const p of h.ponds) if (inBlob(p, x, y)) return at(Surface.Water);
-  if (near.dist === Infinity) return at(Surface.Trees);
+  const wild = wildOf(h);
+  if (near.dist === Infinity) return at(h.sea && farSea(h, x, y) ? Surface.Water : wild);
   if (Math.abs(near.along) < 4 && near.dist < TEE_HALF) return at(Surface.Tee);
+  const { islands } = h.fairway;
+  for (const f of islands) if (inBlob(f, x, y)) return at(Surface.Fairway);
   if (near.dist < fairwayHalf(h, near.along, x, y)) return at(Surface.Fairway);
-  if (near.dist < corridor(h, near.along, x, y)) return at(Surface.Rough);
-  return at(Surface.Trees);
+  if (h.sea) {
+    const out = near.side * h.sea * near.dist;
+    const shore = shoreAt(h, near.along);
+    if (out > shore) return at(Surface.Water);
+    if (out > shore - beachAt(h, near.along)) return at(Surface.Desert);
+  }
+  if (lakes || islandCourse) {
+    const teeIsland = near.along > -12 && near.along < 14 && near.dist < 10;
+    if (teeIsland || near.dist < fairwayHalf(h, near.along, x, y, RING) || islands.some((f) => inBlob(f, x, y, RING))) return at(Surface.Rough);
+  }
+  if (lakes) return at(near.dist < corridor(h, near.along, x, y) + 20 ? Surface.Water : Surface.Trees);
+  if (near.dist < corridor(h, near.along, x, y)) return at(desert ? Surface.Desert : islandCourse ? Surface.Deep : Surface.Rough);
+  return at(wild);
 }
 
 export const surfaceAt = (h: Hole, x: number, y: number) => groundAt(h, x, y).surface;
@@ -235,9 +319,11 @@ export function withGreen(h: Hole, shape: GreenShape | null): Hole {
   return sloped;
 }
 
-/** How far a tree's branches reach from its trunk at height `z`, in yards: a thin trunk, then a cone from a tenth of its height up, as the painters draw it. */
+/** How far a tree's branches reach from its trunk at height `z`, in yards: a pine is a thin trunk, then a cone from a tenth of its height up; a cactus is a column with arms near its middle. */
 export function treeReach(t: Tree, z: number): number {
   if (z < 0 || z >= t.height) return 0;
+  if (t.kind === "cactus") return z > t.height * 0.3 && z < t.height * 0.75 ? 1.4 : 0.5;
+  if (t.kind === "palm") return z > t.height * 0.8 ? 2.5 : 0.4;
   return z < t.height * 0.1 ? 0.4 : ((t.height - z) * 0.15) / 0.9;
 }
 
@@ -390,15 +476,43 @@ function bucketize(path: Point[]): Map<number, number[]> {
 /** The radius of a blob in a direction `phi` from its own `angle`. */
 const radiusToward = (b: Blob, phi: number) => 1 / Math.hypot(Math.sin(phi) / b.rx, Math.cos(phi) / b.ry);
 
-/** The hole for a seed: the same seed always gives the same hole. */
-export const generateHole = (seed: string) => build(seed, false);
+/** The hole for a seed: the same seed always gives the same hole, and another course or island choice keeps its shape, green and pin. */
+export const generateHole = (seed: string, pick: { course?: Course; island?: boolean } = {}) => build(seed, false, pick.course ?? pickCourse(seed), pick.island);
 
 /** A practice range: one wide, straight, calm fairway with nothing in the way. */
-export const generateRange = () => build("range", true);
+export const generateRange = () => build("range", true, PARKLAND, false);
+
+/** Islands of fairway in place of a whole one: at each landing (the drive, and the second shot on a par 5) a shorter island to one side and a longer one to the other, sometimes a lay-up island short of them, and one in front of the green, so the wind or the lie can favor either route. Each is long enough to hold a drive's roll. `strength` shrinks them, until only the tee and the green are left; a lake course always keeps them. */
+function fairwayIslands(h: Hole, course: Course, rng: Rng): Blob[] {
+  const lakes = course.terrain === "lakes";
+  const size = lakes ? Math.max(0.3, 1 - course.strength) : 1 - course.strength;
+  if (course.strength <= 0 || size < 0.05) return [];
+  const scale = 0.55 + 0.45 * size;
+  // Islands sit about 10 yd past where the ball lands, to hold its roll.
+  const drive = (lakes ? 200 : 230) + 10;
+  const stages = h.par === 3 ? [] : h.par === 4 ? [Math.min(drive, h.length - 130)] : [Math.min(drive, h.length - 300), Math.min(drive + 190, h.length - 110)];
+  const islands: Blob[] = [];
+  const add = (along: number, out: number, rx: number, ry: number) => {
+    const at = pointAlong(h, along);
+    const vary = () => (0.85 + 0.3 * rng.next()) * scale;
+    islands.push({ x: at.x + Math.cos(at.angle) * out, y: at.y - Math.sin(at.angle) * out, rx: rx * vary(), ry: ry * vary(), angle: at.angle + (rng.next() - 0.5) * 0.5, wobble: 0.22 });
+  };
+  for (const stage of stages) {
+    const first = rng.next() < 0.5 ? -1 : 1;
+    for (const side of [first, -first]) add(stage + (side === first ? -22 : 22), side * (14 + rng.next() * 8), 20, 36);
+    if (rng.next() < 0.5) add(stage - 85 - rng.next() * 15, (rng.next() - 0.5) * 10, 15, 24);
+  }
+  add(h.length - h.green.ry - 18, (rng.next() - 0.5) * 8, 16, 20);
+  return islands;
+}
 
 const RANGE_LENGTH = 320;
 
-function build(seed: string, range: boolean): Hole {
+/** `island` forces an island green on or off; left out, a lake course always has one and one par 3 in five does. */
+function build(seed: string, range: boolean, course: Course, island?: boolean): Hole {
+  const desert = course.terrain === "desert";
+  const lakes = course.terrain === "lakes";
+  const coastal = course.terrain === "coastal";
   const rng = makeRng(`golf:${seed}`);
   const roll = rng.next();
   const par = range ? 4 : roll < 0.25 ? 3 : roll < 0.75 ? 4 : 5;
@@ -422,7 +536,9 @@ function build(seed: string, range: boolean): Hole {
     y: end.y - Math.sin(last) * pinAcross + Math.cos(last) * pinAlong,
   };
   const half = range ? 32 : par === 3 ? 9 : 13 + rng.int(6);
-  const fairway = { from: range ? 6 : par === 3 ? length - 55 : 25 + rng.int(35), to: length - green.ry + 3, half };
+  const from = range ? 6 : par === 3 ? length - 55 : 25 + rng.int(35);
+  const to = length - green.ry + 3;
+  const fairway = { spans: course.strength > 0 ? [] : [{ from, to }], half, islands: [] };
 
   const bunkers: Blob[] = [];
   const sides = rng.shuffle([-1.9, -1.1, 1.1, 1.9, Math.PI]).slice(0, plan.bunkers);
@@ -437,12 +553,15 @@ function build(seed: string, range: boolean): Hole {
     seed,
     par,
     style: "",
+    course,
     sky: range ? RANGE_SKY : pickConditions(seed),
     length,
     tee: { x: 0, y: 0 },
     pin,
     green,
     contour: null,
+    islandGreen: !range && (island ?? (lakes || (par === 3 && makeRng(`golf-island:${seed}`).next() < 0.2))),
+    sea: coastal ? seaSide(seed, first, last) : 0,
     bunkers,
     ponds,
     wind: { x: 0, y: 0 },
@@ -454,19 +573,22 @@ function build(seed: string, range: boolean): Hole {
     shift: rng.next() * 100,
     buckets: bucketize(path),
   };
+  if (!range) hole.fairway.islands = fairwayIslands(hole, course, makeRng(`golf-islands:${seed}`));
   if (par !== 3 && !range) {
     for (let k = 1 + rng.int(2); k > 0; k--) {
       const at = pointAlong(hole, 205 + rng.int(55));
       const side = rng.next() < 0.5 ? -1 : 1;
       const out = half + 2 + rng.next() * 4;
-      bunkers.push({
+      const bunker = {
         x: at.x + Math.cos(at.angle) * out * side,
         y: at.y - Math.sin(at.angle) * out * side,
         rx: 4 + rng.next() * 2,
         ry: 7 + rng.next() * 5,
         angle: at.angle,
         wobble: 0.3,
-      });
+      };
+      // On a desert or lake course the sand or water all around is already the hazard.
+      if (!desert && !lakes) bunkers.push(bunker);
     }
   }
   if (plan.creek !== null) {
@@ -486,10 +608,34 @@ function build(seed: string, range: boolean): Hole {
     }
   }
 
+  const water = ponds.length > 0;
+  if (hole.islandGreen) {
+    // One bunker by the green stays on the island; water fills the rest.
+    bunkers.splice(1, plan.bunkers - 1);
+    const out = FRINGE + COLLAR + 15;
+    if (!lakes) ponds.push({ x: green.x, y: green.y, rx: green.rx + out, ry: green.ry + out, angle: green.angle, wobble: 0.15 });
+  }
+
   hole.windDraw = { angle: rng.next() * Math.PI * 2, roll: range ? 0 : rng.next() };
   hole.wind = windOf(hole.windDraw, hole.sky);
 
   const SPACING = 8;
+  const kind = desert ? "cactus" : coastal ? "palm" : "pine";
+  /** A tree's height in yards: pines from `pine`, cacti and palms shorter. */
+  const shrink = desert ? 0.5 : coastal ? 0.6 : 1;
+  const tall = (pine: number, spread: number) => pine * shrink + rng.next() * spread * shrink;
+  const offPath = desert ? Surface.Desert : Surface.Rough;
+  // Woods are full of pines. Cacti stand apart in the scrub, and a few stand on the sand, away from the tee, the line of play and the green; palms dot the dunes and the beach.
+  const sparse = makeRng(`golf-cactus:${seed}`);
+  /** `outside` is true past the corridor of play, where the woods or the dunes begin. */
+  const planted = (ground: Ground, x: number, y: number, outside: boolean) => {
+    if (desert) {
+      if (ground.surface === Surface.Trees) return sparse.next() < 0.12;
+      return ground.surface === Surface.Desert && ground.dist > half + 8 && ground.along > 40 && dist({ x, y }, green) > 30 && sparse.next() < 0.03 + 0.04 * course.strength;
+    }
+    if (coastal) return (ground.surface === Surface.Deep && outside && sparse.next() < 0.05) || (ground.surface === Surface.Desert && sparse.next() < 0.08);
+    return ground.surface === Surface.Trees;
+  };
   const xs = path.map((p) => p.x);
   const ys = path.map((p) => p.y);
   for (let gx = Math.min(...xs) - REACH; gx < Math.max(...xs) + REACH; gx += SPACING) {
@@ -497,9 +643,10 @@ function build(seed: string, range: boolean): Hole {
       const x = gx + rng.next() * SPACING * 0.9;
       const y = gy + rng.next() * SPACING * 0.9;
       const ground = groundAt(hole, x, y);
-      if (ground.surface !== Surface.Trees || ground.dist === Infinity) continue;
-      if (ground.dist > corridor(hole, ground.along, x, y) + 50) continue;
-      hole.trees.push({ x, y, height: 15 + rng.next() * 12, seed: rng.int(1e9) });
+      if (ground.dist === Infinity) continue;
+      const edge = corridor(hole, ground.along, x, y);
+      if (ground.dist > edge + 50 || !planted(ground, x, y, ground.dist > edge)) continue;
+      hole.trees.push({ x, y, height: tall(15, 12), seed: rng.int(1e9), kind });
     }
   }
   for (let k = range ? 0 : rng.int(4); k > 0; k--) {
@@ -508,7 +655,7 @@ function build(seed: string, range: boolean): Hole {
     const out = (half + 6 + rng.next() * 6) * side;
     const x = at.x + Math.cos(at.angle) * out;
     const y = at.y - Math.sin(at.angle) * out;
-    if (surfaceAt(hole, x, y) === Surface.Rough) hole.trees.push({ x, y, height: 12 + rng.next() * 8, seed: rng.int(1e9) });
+    if (surfaceAt(hole, x, y) === offPath) hole.trees.push({ x, y, height: tall(12, 8), seed: rng.int(1e9), kind });
   }
   if (plan.guard) {
     // One tall tree at the inside edge of the bend, right where a shot cutting the corner wants to go, and a few behind it.
@@ -520,12 +667,22 @@ function build(seed: string, range: boolean): Hole {
       const x = p.x + Math.cos(p.angle) * out;
       const y = p.y - Math.sin(p.angle) * out;
       const ground = surfaceAt(hole, x, y);
-      if (ground === Surface.Fairway || ground === Surface.Rough) hole.trees.push({ x, y, height: lead ? 24 + rng.next() * 6 : 17 + rng.next() * 8, seed: rng.int(1e9) });
+      const open = ground === Surface.Fairway ? course.strength <= 0 : ground === offPath || ground === Surface.Deep;
+      if (open) hole.trees.push({ x, y, height: lead ? tall(24, 6) : tall(17, 8), seed: rng.int(1e9), kind });
     }
   }
-  const hazards = [plan.creek !== null && "CREEK", plan.creek === null && ponds.length > 0 && "WATER"].filter(Boolean);
-  hole.style = [plan.shape, ...hazards].filter(Boolean).join(", ");
+  const hazards = lakes ? [] : [plan.creek !== null && "CREEK", plan.creek === null && water && "WATER", hole.islandGreen && "ISLAND GREEN"];
+  hole.style = [desert && "DESERT", lakes && "LAKES", coastal && "COASTAL", plan.shape, ...hazards].filter(Boolean).join(", ");
   return hole;
+}
+
+/** The ocean's side: on a bent hole most often the inside of the bend, so cutting the corner means carrying the water. */
+function seaSide(seed: string, first: number, last: number): -1 | 1 {
+  const rng = makeRng(`golf-coast:${seed}`);
+  const turn = Math.atan2(Math.sin(last - first), Math.cos(last - first));
+  const inside = turn < 0 ? -1 : 1;
+  if (Math.abs(turn) > 0.35) return rng.next() < 0.6 ? inside : (-inside as -1 | 1);
+  return rng.next() < 0.5 ? -1 : 1;
 }
 
 /** The wind for a day's draw under its weather. */
@@ -549,7 +706,7 @@ export function practiceSpot(h: Hole, kind: "chip" | "putt", random: () => numbe
     const d = want * (0.9 + random() * 0.2);
     const p = { x: h.pin.x + Math.sin(a) * d, y: h.pin.y + Math.cos(a) * d };
     const s = surfaceAt(h, p.x, p.y);
-    if (kind === "putt" ? s === Surface.Green : s === Surface.Rough || s === Surface.Fairway || s === Surface.Fringe || s === Surface.Sand) return p;
+    if (kind === "putt" ? s === Surface.Green : s === Surface.Rough || s === Surface.Fairway || s === Surface.Fringe || s === Surface.Sand || s === Surface.Desert || s === Surface.Deep) return p;
   }
   return pointAlong(h, h.length - 25);
 }

@@ -47,6 +47,8 @@ const LIE_CARRY: Record<SurfaceId, number> = {
   [Surface.Green]: 0.95,
   [Surface.Sand]: 0.65,
   [Surface.Water]: 1,
+  [Surface.Desert]: 0.9,
+  [Surface.Deep]: 0.7,
 };
 const ROLL_ON_LANDING: Record<SurfaceId, number> = {
   [Surface.Trees]: 0.15,
@@ -57,6 +59,8 @@ const ROLL_ON_LANDING: Record<SurfaceId, number> = {
   [Surface.Green]: 0.75,
   [Surface.Sand]: 0,
   [Surface.Water]: 0,
+  [Surface.Desert]: 0,
+  [Surface.Deep]: 0.1,
 };
 /** Yards of roll used up per yard travelled. */
 const FRICTION: Record<SurfaceId, number> = {
@@ -68,6 +72,8 @@ const FRICTION: Record<SurfaceId, number> = {
   [Surface.Green]: 1,
   [Surface.Sand]: Infinity,
   [Surface.Water]: Infinity,
+  [Surface.Desert]: Infinity,
+  [Surface.Deep]: 8,
 };
 
 /** A full putt rolls one of these distances in yards (15, 30, 60 or 120 feet), whichever is the shortest that reaches past the hole. */
@@ -133,7 +139,7 @@ function roll(hole: Hole, from: Point, angle: number, budget: number, step: numb
     p = next;
     v = after;
     stop = s;
-    if (s === Surface.Sand) break;
+    if (s === Surface.Sand || s === Surface.Desert) break;
     // The speed left, as yards of roll on a flat green.
     if (dist(p, hole.pin) < CUP && (v.x * v.x + v.y * v.y) / 2 < DROP_SPEED) {
       pts.push(hole.pin);
@@ -309,7 +315,7 @@ export function strike(hole: Hole, ball: Ball, aim: number, clubIndex: number, p
   const windAlong = hole.wind.x * dir.x + hole.wind.y * dir.y;
   const windCross = hole.wind.x * right.x + hole.wind.y * right.y;
   const strength = Math.min(power, 1.1);
-  const shaky = ball.lie === Surface.Rough ? 1.3 : ball.lie === Surface.Trees ? 1.8 : 1;
+  const shaky = ball.lie === Surface.Rough ? 1.3 : ball.lie === Surface.Deep ? 1.6 : ball.lie === Surface.Trees ? 1.8 : 1;
   const miss = clamp(accuracy * shaky + Math.max(0, power - 1) * 4 * (accuracy < 0 ? -1 : 1), -1.6, 1.6);
   const share = swingShare(hole, ball, clubIndex);
   const carry = plannedCarry(hole, ball, clubIndex, power) * (1 + windAlong * 0.008);

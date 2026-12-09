@@ -10,7 +10,7 @@ import Typography from "@mui/material/Typography";
 import { makeRng } from "@/components/games/daily";
 import { FONT_STACK, drawCells } from "@/components/misc/winter/canvas";
 import { Grid, type Rgb } from "@/components/misc/winter/paint";
-import { GREEN_NAMES, GREEN_SHAPES, Surface, dist, generateHole, heading, practiceSpot, surfaceAt, toward, withGreen, withSky, type GreenShape, type Hole, type Point } from "./course";
+import { GREEN_NAMES, GREEN_SHAPES, PARKLAND, Surface, dist, generateHole, heading, practiceSpot, surfaceAt, toward, withGreen, withSky, type GreenShape, type Hole, type Point } from "./course";
 import { GOLFERS } from "./golfers";
 import { PUTTER, SAMPLE_HZ, plannedCarry, puttLine, quarterCarries, readGreen, readWords, strike, type Ball, type Shot } from "./shot";
 import { TIMES, type TimeOfDay } from "./sky";
@@ -152,7 +152,7 @@ export default function SlopeLab() {
   const roll = React.useRef<{ shot: Shot; at: number } | null>(null);
 
   const scene = React.useMemo<Scene>(() => {
-    const hole = withGreen(withSky(generateHole(`slope-lab-${greenNo}`), { time, weather: "clear" }), shape);
+    const hole = withGreen(withSky(generateHole(`slope-lab-${greenNo}`, { course: PARKLAND, island: false }), { time, weather: "clear" }), shape);
     const ball = puttSpot(hole, `slope-lab-putt:${greenNo}:${puttNo}`);
     return { hole, ball, aim: heading(ball, hole.pin), words: readWords(readGreen(hole, ball)) };
   }, [shape, time, greenNo, puttNo]);
