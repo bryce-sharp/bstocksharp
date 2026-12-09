@@ -5,7 +5,6 @@ import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
 import IconButton from "@mui/material/IconButton";
 import Paper from "@mui/material/Paper";
-import Slider from "@mui/material/Slider";
 import Stack from "@mui/material/Stack";
 import Typography from "@mui/material/Typography";
 import ChevronLeftIcon from "@mui/icons-material/ChevronLeft";
@@ -56,7 +55,6 @@ import {
   quarterCarries,
   readGreen,
   readWords,
-  shotReach,
   strike,
   suggestAim,
   suggestClub,
@@ -67,12 +65,9 @@ import { TIMES, WEATHERS, describeSky, effectsOf, type Conditions } from "./sky"
 import { PICKS_KEY, loadPicks, playPick, startPick, type Hold, type Picks } from "./sounds";
 import {
   AIM,
-  CLOSE_PUTT_PAST,
   PLAY_LOOKS,
   INTRO_MS,
   INTRO_GREEN,
-  VIEW_LIMITS,
-  DEFAULT_VIEW,
   composeMap,
   composeView,
   drawAim,
@@ -88,9 +83,7 @@ import {
   renderMap,
   renderView,
   text,
-  viewFor,
   type PlayLook,
-  type ViewSettings,
   type MapView,
   type View,
 } from "./view";
@@ -537,11 +530,14 @@ type Screen = { cellW: number; cellH: number; width: number; height: number; col
 type Built = { hole: Hole; key: string; view: View };
 type BuiltMap = { hole: Hole; key: string; map: MapView };
 
-/** The map fills the screen, or sits in the top right corner at `share` of the width, with room below it for the side view. */
-function mapBox(cols: number, rows: number, full: boolean, share: number): Rect {
+/** The map's share of the screen's width when it sits in the corner. */
+const MAP_SHARE = 0.2;
+
+/** The map fills the screen, or sits in the top right corner, with room below it for the side view. */
+function mapBox(cols: number, rows: number, full: boolean): Rect {
   if (full) return { w: cols - 2, h: rows - hudRows(cols) - 2, x: 1, y: 1 };
-  const w = clamp(Math.round(cols * share), 13, cols - 2);
-  return { w, h: clamp(Math.round(rows * share * 2.1), 11, rows - hudRows(cols) - 9), x: cols - w - 1, y: 1 };
+  const w = clamp(Math.round(cols * MAP_SHARE), 13, cols - 2);
+  return { w, h: clamp(Math.round(rows * MAP_SHARE * 2.1), 11, rows - hudRows(cols) - 9), x: cols - w - 1, y: 1 };
 }
 
 /** The side view of the shot sits under the map inset; the full-screen map has none. */
@@ -565,16 +561,6 @@ function draw(ctx: CanvasRenderingContext2D, screen: Screen, frame: Grid, boxes:
 
 function startSeed(): string {
   return new URLSearchParams(window.location.search).get("seed") ?? todayKey();
-}
-
-/** View settings from the URL, so a tuned view can be shared as a link. */
-function startView(): ViewSettings {
-  const query = new URLSearchParams(window.location.search);
-  const read = (key: keyof ViewSettings) => {
-    const v = Number(query.get(key));
-    return query.has(key) && Number.isFinite(v) ? clamp(v, VIEW_LIMITS[key].min, VIEW_LIMITS[key].max) : DEFAULT_VIEW[key];
-  };
-  return { fov: read("fov"), back: read("back"), horizon: read("horizon"), curve: read("curve"), map: read("map") };
 }
 
 function startMode(): Mode {
@@ -606,9 +592,6 @@ const SLOPE_NAMES: Record<PlayLook, string> = { arrows: "Arrows", shade: "Shadin
 const SLOPE_STEPS: readonly (readonly PlayLook[])[] = [PLAY_LOOKS, ["arrows"], ["shade"], []];
 const slopeWords = (looks: readonly PlayLook[]) => looks.map((l) => SLOPE_NAMES[l].toLowerCase()).join(" and ") || "off";
 
-/** True when putts use the closer camera from the slope lab. */
-const startClosePutts = () => new URLSearchParams(window.location.search).get("putts") === "close";
-
 /** A row of buttons that picks one of `items`; the picked one is filled. */
 const labelled = <T extends string>(items: readonly T[]) => items.map((value) => ({ value, label: value[0].toUpperCase() + value.slice(1) }));
 
@@ -616,7 +599,6 @@ const labelled = <T extends string>(items: readonly T[]) => items.map((value) =>
 export default function GolfMockup() {
   useFloatingHeader();
   const [seed, setSeed] = React.useState(startSeed);
-  const [settings, setSettings] = React.useState<ViewSettings>(startView);
   const [mode, setMode] = React.useState<Mode>(startMode);
   const [panelOpen, setPanelOpen] = React.useState(false);
   const [fullMap, setFullMap] = React.useState(false);
@@ -624,7 +606,6 @@ export default function GolfMockup() {
   const [soundOn, setSoundOn] = React.useState(true);
   const [green, setGreen] = React.useState<GreenShape | null>(startGreen);
   const [slopes, setSlopes] = React.useState<readonly PlayLook[]>(startSlopes);
-  const [closePutts, setClosePutts] = React.useState(startClosePutts);
   const hole = React.useMemo(() => {
     if (mode === "range") return generateRange();
     const base = generateHole(seed);
@@ -632,7 +613,7 @@ export default function GolfMockup() {
     return green ? withGreen(lit, green) : lit;
   }, [mode, seed, skyPick, green]);
   const game = React.useRef<Game | null>(null);
-  const live = React.useRef({ settings, fullMap, slopes, closePutts });
+  const live = React.useRef({ fullMap, slopes });
   const wrapRef = React.useRef<HTMLDivElement>(null);
   const statusRef = React.useRef<HTMLDivElement>(null);
   const canvasRef = React.useRef<HTMLCanvasElement>(null);
@@ -646,8 +627,8 @@ export default function GolfMockup() {
   );
 
   React.useEffect(() => {
-    live.current = { settings, fullMap, slopes, closePutts };
-  }, [settings, fullMap, slopes, closePutts]);
+    live.current = { fullMap, slopes };
+  }, [fullMap, slopes]);
 
   React.useEffect(() => {
     if (!soundOn) return;
@@ -702,11 +683,9 @@ export default function GolfMockup() {
       ...skyPick,
       ...(green && { green }),
       ...(slopes.join() !== PLAY_LOOKS.join() && { slopes: slopes.join(",") || "none" }),
-      ...(closePutts && { putts: "close" }),
-      ...Object.fromEntries((Object.keys(settings) as (keyof ViewSettings)[]).filter((k) => settings[k] !== DEFAULT_VIEW[k]).map((k) => [k, String(settings[k])])),
     }).toString();
     window.history.replaceState(null, "", query ? `?${query}` : window.location.pathname);
-  }, [seed, mode, settings, skyPick, green, slopes, closePutts]);
+  }, [seed, mode, skyPick, green, slopes]);
 
   React.useEffect(() => {
     const wrap = wrapRef.current;
@@ -761,14 +740,11 @@ export default function GolfMockup() {
       const said = spoken(g, putting ? read.words : null);
       if (said && statusRef.current && statusRef.current.textContent !== said) statusRef.current.textContent = said;
       const { fullMap: full, slopes: looks } = live.current;
-      const past = putting && live.current.closePutts ? CLOSE_PUTT_PAST : undefined;
-      const cam = viewFor(live.current.settings, g.hole, g.ball, g.club);
       const { cols, rows } = screen;
-      const reach = shotReach(g.hole, g.ball, g.club);
       // A new time or weather keeps the seed but makes a new hole object, so the hole itself is part of what is cached.
-      const key = `${cols}x${rows}|${g.ball.x},${g.ball.y}|${g.aim}|${reach}|${cam.fov},${cam.back},${cam.horizon},${cam.curve}|${looks.join()}|${past}`;
-      if (built?.hole !== g.hole || built.key !== key) built = { hole: g.hole, key, view: renderView(g.hole, makeCamera(g.hole, g.ball, g.aim, reach, cols, rows, cam, past), 2, looks) };
-      const box = mapBox(cols, rows, full, live.current.settings.map);
+      const key = `${cols}x${rows}|${g.ball.x},${g.ball.y}|${g.aim}|${g.club}|${looks.join()}`;
+      if (built?.hole !== g.hole || built.key !== key) built = { hole: g.hole, key, view: renderView(g.hole, makeCamera(g.hole, g.ball, g.aim, g.club, cols, rows), 2, looks) };
+      const box = mapBox(cols, rows, full);
       const mapKey = `${box.w}x${box.h}|${full || `${g.ball.x},${g.ball.y}|${g.aim}|${g.club}`}|${looks.join()}`;
       if (builtMap?.hole !== g.hole || builtMap.key !== mapKey) {
         builtMap = { hole: g.hole, key: mapKey, map: renderMap(g.hole, box.w, box.h, full ? g.hole.tee : g.ball, mapFocus(g.hole, g.ball, full, markPoints(g.hole, g.ball, g.aim, g.club)), looks) };
@@ -778,7 +754,7 @@ export default function GolfMockup() {
       const flying = g.phase === "flight" || g.phase === "result" || g.phase === "holed";
       const upTo = g.phase === "flight" ? shotIndex(g, now) : (g.shot?.samples.length ?? 1) - 1;
       if (g.phase === "intro") {
-        const cam = introCamera(g.hole, view.cam, (now - g.phaseAt) / INTRO_MS, live.current.settings);
+        const cam = introCamera(g.hole, view.cam, (now - g.phaseAt) / INTRO_MS);
         composeView(renderView(g.hole, cam, 1), frame, now / 1000);
         drawFlag(frame, cam, g.hole, now / 1000);
         writeHud(frame, g, now, touch);
@@ -1007,15 +983,6 @@ export default function GolfMockup() {
                       onPick={(v) => setSlopes(PLAY_LOOKS.filter((k) => (k === l ? v === "on" : slopes.includes(k))))}
                     />
                   ))}
-                  <Choices
-                    label="Putting camera"
-                    items={[
-                      { value: "far", label: "Putting camera as now" },
-                      { value: "close", label: "Closer" },
-                    ]}
-                    value={closePutts ? "close" : "far"}
-                    onPick={(v) => setClosePutts(v === "close")}
-                  />
                   <Button size="small" variant="text" component={Link} href="/games/fairway/lab/slopes" sx={{ color: ACCENT, alignSelf: "flex-start" }}>
                     Slope lab
                   </Button>
@@ -1035,38 +1002,12 @@ export default function GolfMockup() {
                   Sound lab
                 </Button>
               </Stack>
-              {(
-                [
-                  ["fov", "Field of view", (v: number) => `${v} deg`],
-                  ["back", "Camera behind the ball", (v: number) => `${v} yd`],
-                  ["horizon", "Sky line", (v: number) => `${Math.round(v * 100)}%`],
-                  ["curve", "Ground curve", (v: number) => (v ? v.toFixed(1) : "flat")],
-                  ["map", "Map size", (v: number) => `${Math.round(v * 100)}% of the width`],
-                ] as const
-              ).map(([key, label, show]) => (
-                <Box key={key}>
-                  <Typography variant="caption" sx={{ fontFamily: FONT_STACK }}>
-                    {label}: {show(settings[key])}
-                  </Typography>
-                  <Slider
-                    aria-label={label}
-                    size="small"
-                    value={settings[key]}
-                    {...VIEW_LIMITS[key]}
-                    onChange={(_, v) => setSettings((c) => ({ ...c, [key]: v as number }))}
-                    sx={{ color: ACCENT }}
-                  />
-                </Box>
-              ))}
               <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap" }}>
                 <Button size="small" variant="outlined" onClick={newHole} sx={{ color: ACCENT, borderColor: LINE }}>
                   New hole
                 </Button>
                 <Button size="small" variant="outlined" onClick={() => setSeed(todayKey())} sx={{ color: ACCENT, borderColor: LINE }}>
                   Today
-                </Button>
-                <Button size="small" variant="outlined" onClick={() => setSettings(DEFAULT_VIEW)} sx={{ color: ACCENT, borderColor: LINE }}>
-                  Reset view
                 </Button>
                 <Button size="small" variant="outlined" onClick={replayIntro} sx={{ color: ACCENT, borderColor: LINE }}>
                   Play intro

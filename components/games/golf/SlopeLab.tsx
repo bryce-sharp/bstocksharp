@@ -12,12 +12,10 @@ import { FONT_STACK, drawCells } from "@/components/misc/winter/canvas";
 import { Grid, type Rgb } from "@/components/misc/winter/paint";
 import { GREEN_NAMES, GREEN_SHAPES, Surface, dist, generateHole, heading, practiceSpot, surfaceAt, toward, withGreen, withSky, type GreenShape, type Hole, type Point } from "./course";
 import { GOLFERS } from "./golfers";
-import { PUTTER, SAMPLE_HZ, plannedCarry, puttLine, quarterCarries, readGreen, readWords, shotReach, strike, type Ball, type Shot } from "./shot";
+import { PUTTER, SAMPLE_HZ, plannedCarry, puttLine, quarterCarries, readGreen, readWords, strike, type Ball, type Shot } from "./shot";
 import { TIMES, type TimeOfDay } from "./sky";
 import { ACCENT, Choices, INK, LINE, MUTED, PAGE } from "./ui";
 import {
-  CLOSE_PUTT_PAST,
-  DEFAULT_VIEW,
   PLAY_LOOKS,
   SLOPE_LOOKS,
   composeMap,
@@ -36,7 +34,6 @@ import {
   renderMap,
   renderView,
   text,
-  viewFor,
   type MapView,
   type SlopeLook,
   type View,
@@ -78,7 +75,7 @@ function straightPutt(hole: Hole, ball: Ball): Shot {
   return strike(hole, ball, heading(ball, hole.pin), PUTTER, power, 0);
 }
 
-type Scene = { hole: Hole; ball: Ball; aim: number; words: string; close: boolean };
+type Scene = { hole: Hole; ball: Ball; aim: number; words: string };
 type Built = { scene: Scene; key: string; frame: Grid; view: View; map: MapView; box: { x: number; y: number; w: number; h: number }; line: Point[] };
 type Cache = { built: Built | null; buckets: Map<number, number[]> };
 
@@ -102,8 +99,7 @@ function paint(canvas: HTMLCanvasElement, looks: readonly SlopeLook[], scene: Sc
   const { hole, ball, aim } = scene;
   const key = `${cols}x${rows}`;
   if (cache.built?.scene !== scene || cache.built.key !== key) {
-    const cam = viewFor(DEFAULT_VIEW, hole, ball, PUTTER);
-    const view = renderView(hole, makeCamera(hole, ball, aim, shotReach(hole, ball, PUTTER), cols, rows, cam, scene.close ? CLOSE_PUTT_PAST : undefined), 2, looks);
+    const view = renderView(hole, makeCamera(hole, ball, aim, PUTTER, cols, rows), 2, looks);
     const w = Math.round(cols * 0.3);
     const box = { w, h: Math.round(rows * 0.5), x: cols - w - 1, y: 1 };
     const map = renderMap(hole, box.w, box.h, ball, mapFocus(hole, ball, false, markPoints(hole, ball, aim, PUTTER)), looks);
@@ -152,15 +148,14 @@ export default function SlopeLab() {
   const [time, setTime] = React.useState<TimeOfDay>("midday");
   const [greenNo, setGreenNo] = React.useState(1);
   const [puttNo, setPuttNo] = React.useState(1);
-  const [close, setClose] = React.useState(false);
   const canvases = React.useRef<(HTMLCanvasElement | null)[]>([]);
   const roll = React.useRef<{ shot: Shot; at: number } | null>(null);
 
   const scene = React.useMemo<Scene>(() => {
     const hole = withGreen(withSky(generateHole(`slope-lab-${greenNo}`), { time, weather: "clear" }), shape);
     const ball = puttSpot(hole, `slope-lab-putt:${greenNo}:${puttNo}`);
-    return { hole, ball, aim: heading(ball, hole.pin), words: readWords(readGreen(hole, ball)), close };
-  }, [shape, time, greenNo, puttNo, close]);
+    return { hole, ball, aim: heading(ball, hole.pin), words: readWords(readGreen(hole, ball)) };
+  }, [shape, time, greenNo, puttNo]);
   const live = React.useRef(scene);
 
   React.useEffect(() => {
@@ -207,15 +202,6 @@ export default function SlopeLab() {
               {GREEN_NAMES[shape].about} This putt is {feet} ft. Straight at the pin: {scene.words.toLowerCase()}.
             </Typography>
             <Choices label="Time of day" items={TIMES.map((t) => ({ value: t, label: t[0].toUpperCase() + t.slice(1) }))} value={time} onPick={setTime} />
-            <Choices
-              label="Putting camera"
-              items={[
-                { value: "mockup", label: "Camera like the mockup" },
-                { value: "close", label: "Closer to the green" },
-              ]}
-              value={close ? "close" : "mockup"}
-              onPick={(v) => setClose(v === "close")}
-            />
             <Stack direction="row" sx={{ gap: 1.5, flexWrap: "wrap" }}>
               <Button variant="contained" onClick={rollPutt} sx={{ bgcolor: ACCENT, color: PAGE, "&:hover": { bgcolor: ACCENT } }}>
                 Roll a putt at the pin
@@ -245,7 +231,7 @@ export default function SlopeLab() {
                     size="small"
                     variant="outlined"
                     component={Link}
-                    href={`/games/fairway?mode=putt&green=${shape}&slopes=${panel.looks.join(",") || "none"}${close ? "&putts=close" : ""}`}
+                    href={`/games/fairway?mode=putt&green=${shape}&slopes=${panel.looks.join(",") || "none"}`}
                     sx={{ color: ACCENT, borderColor: LINE, flexShrink: 0 }}
                   >
                     Putt with this

@@ -4,31 +4,20 @@ import { CELL_ASPECT, Grid, SPACE, clamp, mix, noise1, noise2, paintSpruce, scal
 import { figureCells, type FigureCell, type FigureDef } from "@/components/misc/winter/figures";
 import { Surface, dist, groundAt, heading, heightAt, inBlob, nearest, pointAlong, slopeAt, toward, treeReach, underTree, type Contour, type Hole, type Point, type SurfaceId } from "./course";
 import { BALL_CELL } from "./golfers";
-import { PUTTER, SAMPLE_HZ, plannedCarry, quarterCarries, type Ball, type Sample } from "./shot";
+import { PUTTER, SAMPLE_HZ, plannedCarry, quarterCarries, shotReach, type Ball, type Sample } from "./shot";
 import { lightOf, type Light, type Weather } from "./sky";
 
 // The hole drawn in text cells: behind the golfer, with real perspective, and from above as a map.
 
-/** `horizon` is the sky line's share of the height, `curve` bends far ground up so it gets more rows, and `map` is the map's share of the width. */
-export type ViewSettings = { fov: number; back: number; horizon: number; curve: number; map: number };
-export const DEFAULT_VIEW: ViewSettings = { fov: 30, back: 45, horizon: 0.2, curve: 0.5, map: 0.2 };
-export const VIEW_LIMITS: Record<keyof ViewSettings, { min: number; max: number; step: number }> = {
-  fov: { min: 15, max: 90, step: 1 },
-  back: { min: 3, max: 120, step: 1 },
-  horizon: { min: 0.05, max: 0.5, step: 0.01 },
-  curve: { min: 0, max: 3, step: 0.1 },
-  map: { min: 0.12, max: 0.5, step: 0.01 },
-};
-/** A putt is short, so the camera comes in close enough to spread its marks over the green. */
-export const viewFor = (s: ViewSettings, hole: Hole, ball: Ball, clubIndex: number): ViewSettings =>
-  clubIndex === PUTTER ? { ...s, back: clamp(plannedCarry(hole, ball, PUTTER, 1) * 1.8, 8, s.back) } : s;
+/** The camera, tuned by eye in the mockup: `fov` is the field of view in degrees, `back` the yards from the camera to the ball, `horizon` the sky line's share of the height, and `curve` how much far ground bends up so it gets more rows. */
+const VIEW = { fov: 30, back: 45, horizon: 0.2, curve: 0.5 };
 
 /** Where the ball sits on screen, as a share of the height. */
 const BALL_ROW = 0.86;
 /** Ground this far past the end of the hole still shows; beyond it is sky. */
 const PAST_HOLE = 110;
-/** The closer putting camera shows only this far past the hole, so the green fills more of the view; the slope lab tries it out. */
-export const CLOSE_PUTT_PAST = 20;
+/** A putt's view shows only this far past the hole, so the green fills the screen. */
+const PUTT_PAST = 20;
 
 type Vec3 = [number, number, number];
 export type Camera = {
@@ -52,8 +41,13 @@ export type Camera = {
   rows: number;
 };
 
-/** A camera behind the ball along `aim`, placed so the ball sits low and the far edge (`reach` yd out, or the hole's end, plus `past` yd) meets the sky line. */
-export function makeCamera(hole: Hole, ball: Point, aim: number, reach: number, cols: number, rows: number, s: ViewSettings, past = PAST_HOLE): Camera {
+/** A camera behind the ball along `aim`, placed so the ball sits low and the far edge (as far as `club` reaches, or the hole's end, plus a margin) meets the sky line. */
+export function makeCamera(hole: Hole, ball: Ball, aim: number, club: number, cols: number, rows: number): Camera {
+  const putt = club === PUTTER;
+  // A putt is short, so the camera comes in close enough to spread its marks over the green.
+  const s = putt ? { ...VIEW, back: clamp(plannedCarry(hole, ball, PUTTER, 1) * 1.8, 8, VIEW.back) } : VIEW;
+  const past = putt ? PUTT_PAST : PAST_HOLE;
+  const reach = shotReach(hole, ball, club);
   const focal = (cols * CELL_ASPECT) / 2 / Math.tan((s.fov * Math.PI) / 360);
   const cy = rows / 2;
   const bend = s.curve / 1000;
@@ -80,17 +74,17 @@ export function makeCamera(hole: Hole, ball: Point, aim: number, reach: number, 
   const height = lo;
   const pitch = below(height, s.back) - Math.atan((rows * BALL_ROW - cy) / focal);
   const eye: Vec3 = [ball.x - d.x * s.back, ball.y - d.y * s.back, height];
-  return cameraAt(eye, aim, pitch, { cull: { ball, aim }, range, horizon: rows * s.horizon }, cols, rows, s);
+  return cameraAt(eye, aim, pitch, { cull: { ball, aim }, range, horizon: rows * s.horizon }, cols, rows);
 }
 
 /** A camera at `eye` facing `yaw` and tilted down by `pitch`; `horizon` is the first row that can show ground. */
-function cameraAt(eye: Vec3, yaw: number, pitch: number, o: Pick<Camera, "cull" | "range" | "horizon">, cols: number, rows: number, s: ViewSettings): Camera {
-  const focal = (cols * CELL_ASPECT) / 2 / Math.tan((s.fov * Math.PI) / 360);
+function cameraAt(eye: Vec3, yaw: number, pitch: number, o: Pick<Camera, "cull" | "range" | "horizon">, cols: number, rows: number): Camera {
+  const focal = (cols * CELL_ASPECT) / 2 / Math.tan((VIEW.fov * Math.PI) / 360);
   const d = toward(yaw);
   const f: Vec3 = [d.x * Math.cos(pitch), d.y * Math.cos(pitch), -Math.sin(pitch)];
   const r: Vec3 = [d.y, -d.x, 0];
   const u: Vec3 = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
-  return { eye, f, r, u, focal, cx: cols / 2, cy: rows / 2, horizon: o.horizon, yaw, bend: s.curve / 1000, range: o.range, cull: o.cull, cols, rows };
+  return { eye, f, r, u, focal, cx: cols / 2, cy: rows / 2, horizon: o.horizon, yaw, bend: VIEW.curve / 1000, range: o.range, cull: o.cull, cols, rows };
 }
 
 /** How long the opening flyover lasts, and when its parts end: circling the green, then flying back up the hole; the drop onto the golfer follows. */
@@ -114,11 +108,11 @@ function alongHole(hole: Hole, a: Point, sa: number, b: Point, sb: number, u: nu
 }
 
 /** The flyover at `t` (0 to 1): it circles the green, flies back as its gaze slides down the fairway, then drops onto `play`, leaving out its trees. */
-export function introCamera(hole: Hole, play: Camera, t: number, s: ViewSettings): Camera {
+export function introCamera(hole: Hole, play: Camera, t: number): Camera {
   const { cols, rows, cull } = play;
   // Far enough that no tree ever crosses the far edge while the camera flies over the hole.
-  const range = hole.length + s.back + TOP.back + 2 * PAST_HOLE;
-  const bend = s.curve / 1000;
+  const range = hole.length + VIEW.back + TOP.back + 2 * PAST_HOLE;
+  const bend = VIEW.curve / 1000;
   const approach = heading(hole.pin, pointAlong(hole, hole.length - 60));
   const orbitEye = (angle: number): Vec3 => [hole.pin.x + Math.sin(angle) * ORBIT.out, hole.pin.y + Math.cos(angle) * ORBIT.out, ORBIT.up];
   const ahead = toward(play.yaw);
@@ -127,7 +121,7 @@ export function introCamera(hole: Hole, play: Camera, t: number, s: ViewSettings
   const far = play.range + TOP.back - 40;
   const tilt = clamp(Math.atan2(TOP.up - bend * far * far, far) + Math.atan(play.cy / play.focal), TOP.pitch, TOP.steepest);
   // Where even the steepest tilt shows ground past that edge, the drop's far edge starts at the farthest ground in view and closes in.
-  const first = cameraAt(top, play.yaw, tilt, { cull, range: Infinity, horizon: 0 }, cols, rows, s);
+  const first = cameraAt(top, play.yaw, tilt, { cull, range: Infinity, horizon: 0 }, cols, rows);
   const extra = Math.max(0, Math.min(range, Math.max(groundDistance(first, 0, 0), groundDistance(first, cols / 2, 0))) - play.range - TOP.back);
   // The ground the drop's first view looks at, where its tilt meets the bent ground straight ahead.
   const tan = Math.tan(tilt);
@@ -135,7 +129,7 @@ export function introCamera(hole: Hole, play: Camera, t: number, s: ViewSettings
   const landing = { x: top[0] + ahead.x * reach, y: top[1] + ahead.y * reach };
   const facing = (eye: Vec3, at: Point) => {
     const d = Math.hypot(at.x - eye[0], at.y - eye[1]);
-    return cameraAt(eye, heading({ x: eye[0], y: eye[1] }, at), Math.atan2(eye[2] - bend * d * d, d), { cull, range, horizon: 0 }, cols, rows, s);
+    return cameraAt(eye, heading({ x: eye[0], y: eye[1] }, at), Math.atan2(eye[2] - bend * d * d, d), { cull, range, horizon: 0 }, cols, rows);
   };
   if (t < INTRO_GREEN) return facing(orbitEye(approach + ORBIT.swing * (1 - ease(t / INTRO_GREEN))), hole.pin);
   if (t < INTRO_BACK) {
@@ -153,7 +147,7 @@ export function introCamera(hole: Hole, play: Camera, t: number, s: ViewSettings
   const pitch = tilt + (-Math.asin(play.f[2]) - tilt) * u;
   // The far edge stays where the play view's far edge is, so no tree crosses it on the way down.
   const edge = play.range + Math.hypot(eye[0] - play.eye[0], eye[1] - play.eye[1]) + extra * (1 - u);
-  return cameraAt(eye, play.yaw, pitch, { cull, range: edge, horizon: 0 }, cols, rows, s);
+  return cameraAt(eye, play.yaw, pitch, { cull, range: edge, horizon: 0 }, cols, rows);
 }
 
 const lift = (cam: Camera, x: number, y: number) => cam.bend * ((x - cam.eye[0]) ** 2 + (y - cam.eye[1]) ** 2);
