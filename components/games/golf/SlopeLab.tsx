@@ -102,7 +102,7 @@ function paint(canvas: HTMLCanvasElement, looks: readonly SlopeLook[], scene: Sc
     const view = renderView(hole, makeCamera(hole, ball, aim, PUTTER, cols, rows), 2, looks);
     const w = Math.round(cols * 0.3);
     const box = { w, h: Math.round(rows * 0.5), x: cols - w - 1, y: 1 };
-    const map = renderMap(hole, box.w, box.h, ball, mapFocus(hole, ball, false, markPoints(hole, ball, aim, PUTTER)), looks);
+    const map = renderMap(hole, box.w, box.h, ball, mapFocus(hole, ball, "shot", markPoints(hole, ball, aim, PUTTER)), looks);
     const line = looks.includes("read") ? puttLineStart(puttLine(hole, ball, aim)) : [];
     cache.built = { scene, key, frame: new Grid(cols, rows), view, map, box, line };
   }

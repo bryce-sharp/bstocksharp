@@ -797,9 +797,30 @@ export function markPoints(hole: Hole, ball: Ball, aim: number, clubIndex: numbe
   return carries.slice(0, past < 0 ? carries.length : past + 1).map((carry) => ({ x: ball.x + d.x * carry, y: ball.y + d.y * carry }));
 }
 
+/** What a map shows: the shot from the ball (the corner map), the whole hole, or the green up close. */
+export type MapMode = "shot" | "hole" | "green";
+/** The green up close shows this many yards past its edge, so bunkers and water beside it show. */
+const GREEN_MARGIN = 10;
+/** A ball this close to the pin stays in the green close-up, so a chip shows where it starts. */
+const CHIP_RANGE = 60;
+
+/** The full map shows the green up close when `club` can reach it, so the player sees what the shot lands on, and the whole hole otherwise. */
+export function fullMapMode(hole: Hole, ball: Ball, club: number): MapMode {
+  return shotReach(hole, ball, club) >= dist(ball, hole.green) - Math.max(hole.green.rx, hole.green.ry) ? "green" : "hole";
+}
+
 /** What the map must show: `fit` both ways, while `ahead` (the green and the hole just past the pin) only stretches it up and down. */
-export function mapFocus(hole: Hole, ball: Point, whole: boolean, marks: Point[]): { fit: Point[]; ahead: Point[] } {
-  if (whole) return { fit: hole.path, ahead: [] };
+export function mapFocus(hole: Hole, ball: Point, mode: MapMode, marks: Point[]): { fit: Point[]; ahead: Point[] } {
+  if (mode === "hole") return { fit: hole.path, ahead: [] };
+  if (mode === "green") {
+    const g = hole.green;
+    const reach = Math.max(g.rx, g.ry) + GREEN_MARGIN;
+    const ring = Array.from({ length: 8 }, (_, k) => {
+      const d = toward((k * Math.PI) / 4);
+      return { x: g.x + d.x * reach, y: g.y + d.y * reach };
+    });
+    return { fit: dist(ball, hole.pin) <= CHIP_RANGE ? [...ring, ball] : ring, ahead: [] };
+  }
   const d = toward(heading(ball, hole.pin));
   const forward = (p: Point) => (p.x - ball.x) * d.x + (p.y - ball.y) * d.y;
   const far = forward(hole.pin) + 12;

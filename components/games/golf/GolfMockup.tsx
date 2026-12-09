@@ -80,6 +80,7 @@ import {
   drawGolfer,
   drawSide,
   drawYardage,
+  fullMapMode,
   introCamera,
   makeCamera,
   mapFocus,
@@ -776,9 +777,13 @@ export default function GolfMockup() {
       const key = `${cols}x${rows}|${g.ball.x},${g.ball.y}|${g.aim}|${g.club}|${looks.join()}`;
       if (built?.hole !== g.hole || built.key !== key) built = { hole: g.hole, key, view: renderView(g.hole, makeCamera(g.hole, g.ball, g.aim, g.club, cols, rows), 2, looks) };
       const box = mapBox(cols, rows, full);
-      const mapKey = `${box.w}x${box.h}|${full || `${g.ball.x},${g.ball.y}|${g.aim}|${g.club}`}|${looks.join()}`;
+      const mapMode = full ? fullMapMode(g.hole, g.ball, g.club) : "shot";
+      // The whole hole never moves; the green close-up moves with the ball; the corner map also follows the aim and the club.
+      const follows = { hole: "", green: ballAt, shot: `${ballAt}|${g.aim}|${g.club}` }[mapMode];
+      const mapKey = `${box.w}x${box.h}|${mapMode}|${follows}|${looks.join()}`;
       if (builtMap?.hole !== g.hole || builtMap.key !== mapKey) {
-        builtMap = { hole: g.hole, key: mapKey, map: renderMap(g.hole, box.w, box.h, full ? g.hole.tee : g.ball, mapFocus(g.hole, g.ball, full, markPoints(g.hole, g.ball, g.aim, g.club)), looks) };
+        const focus = mapFocus(g.hole, g.ball, mapMode, markPoints(g.hole, g.ball, g.aim, g.club));
+        builtMap = { hole: g.hole, key: mapKey, map: renderMap(g.hole, box.w, box.h, mapMode === "hole" ? g.hole.tee : g.ball, focus, looks) };
       }
 
       const view = built.view;
