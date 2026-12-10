@@ -59,7 +59,7 @@ export function chasmShare(c: Chasm, x: number, y: number): number {
   const across = dx * co - dy * s;
   // The ravine winds a little, and its rims come and go.
   const along = dx * s + dy * co - 14 * (noise1(across * 0.012 + c.shift) - 0.5);
-  return Math.abs(along) / (c.half * (1 + 0.35 * (noise1(across * 0.05 + c.shift + 10) - 0.5)));
+  return Math.abs(along) / (c.half + 6 * (noise1(across * 0.05 + c.shift + 10) - 0.5));
 }
 
 /** A river runs along the floor of a chasm, out to this share of the way to its rims. */

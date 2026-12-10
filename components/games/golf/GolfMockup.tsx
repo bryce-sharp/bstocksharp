@@ -37,6 +37,7 @@ import {
   generateRange,
   practiceSpot,
   reliefAt,
+  strengthChoices,
   surfaceAt,
   surfaceName,
   toward,
@@ -50,7 +51,8 @@ import {
 } from "./course";
 import { GOLFERS, type Pose } from "./golfers";
 import { FLOOR, OVER, POWER_RATE, PURE, QUARTERS, RETURN_RATE, SWEET } from "./meter";
-import { ACCENT, Choices, INK, LINE, MUTED, PAGE } from "./ui";
+import { FEATURES, FEATURE_ODDS, featureFits, type Feature } from "./odds";
+import { ACCENT, Choices, INK, LINE, MAP_BG, MUTED, PAGE } from "./ui";
 import {
   CLUBS,
   PUTTER,
@@ -680,7 +682,7 @@ function draw(ctx: CanvasRenderingContext2D, screen: Screen, frame: Grid, boxes:
   ctx.fillRect(0, 0, width, height);
   ctx.fillStyle = "#020304";
   ctx.fillRect(0, top * cellH, width, height - top * cellH);
-  ctx.fillStyle = "#06100a";
+  ctx.fillStyle = MAP_BG;
   for (const box of boxes) ctx.fillRect(box.x * cellW, box.y * cellH, box.w * cellW, box.h * cellH);
   drawCells(ctx, frame, cellW, cellH, buckets);
 }
@@ -711,28 +713,15 @@ function startCourse(): Course | null {
   return { terrain, strength: Number.isFinite(strength) ? clamp(strength, 0, 1) : 0 };
 }
 
-/** An island green forced on or off from the URL (`island=1` or `0`); null is the day's own. */
-function startIsland(): boolean | null {
-  const asked = new URLSearchParams(window.location.search).get("island");
-  return asked === "1" ? true : asked === "0" ? false : null;
+/** A hole type picked in the panel to try out, from the URL (`type`); null is the day's own. */
+function startFeature(): Feature | null {
+  return FEATURES.find((f) => f === new URLSearchParams(window.location.search).get("type")) ?? null;
 }
 
-/** How much fairway a course keeps, from the panel's three choices. */
-const FAIRWAYS: { value: string; label: string }[] = [
-  { value: "0", label: "Full fairway" },
-  { value: "0.5", label: "Islands" },
-  { value: "1", label: "Tee and green" },
-];
-/** In the mountains the same knob sets the size of the climbs and how often a chasm crosses the hole. */
-const HILLS: { value: string; label: string }[] = [
-  { value: "0", label: "Gentle hills" },
-  { value: "0.5", label: "Big climbs" },
-  { value: "1", label: "Chasms" },
-];
-
-/** A green shape from the URL; with no shape the green is flat. */
-function startGreen(): GreenShape | null {
-  return GREEN_SHAPES.find((s) => s === new URLSearchParams(window.location.search).get("green")) ?? null;
+/** A green shape picked to try out, or flat, from the URL; null is the hole's own green. */
+function startGreen(): GreenShape | "flat" | null {
+  const asked = new URLSearchParams(window.location.search).get("green");
+  return asked === "flat" ? "flat" : (GREEN_SHAPES.find((s) => s === asked) ?? null);
 }
 
 /** The slope helps that are on, from the URL; both are on unless the link says otherwise. */
@@ -778,16 +767,16 @@ export default function GolfMockup() {
   const [mapAt, setMapAt] = React.useState<{ corner: PxBox; full: PxBox } | null>(null);
   const [skyPick, setSkyPick] = React.useState<Partial<Conditions>>(startSky);
   const [coursePick, setCoursePick] = React.useState<Course | null>(startCourse);
-  const [islandPick, setIslandPick] = React.useState<boolean | null>(startIsland);
+  const [featurePick, setFeaturePick] = React.useState<Feature | null>(startFeature);
   const [soundOn, setSoundOn] = React.useState(true);
-  const [green, setGreen] = React.useState<GreenShape | null>(startGreen);
+  const [green, setGreen] = React.useState<GreenShape | "flat" | null>(startGreen);
   const [slopes, setSlopes] = React.useState<readonly PlayLook[]>(startSlopes);
   const hole = React.useMemo(() => {
     if (mode === "range") return generateRange();
-    const base = generateHole(seed, { course: coursePick ?? undefined, island: islandPick ?? undefined });
+    const base = generateHole(seed, { course: coursePick ?? undefined, feature: featurePick ?? undefined });
     const lit = Object.keys(skyPick).length ? withSky(base, { ...base.sky, ...skyPick }) : base;
-    return green ? withGreen(lit, green) : lit;
-  }, [mode, seed, skyPick, coursePick, islandPick, green]);
+    return green ? withGreen(lit, green === "flat" ? null : green) : lit;
+  }, [mode, seed, skyPick, coursePick, featurePick, green]);
   const game = React.useRef<Game | null>(null);
   const live = React.useRef({ fullMap, slopes });
   const wrapRef = React.useRef<HTMLDivElement>(null);
@@ -850,7 +839,7 @@ export default function GolfMockup() {
   React.useEffect(() => {
     // Trying another time or weather keeps the round going; another course changes the ground, so the round starts again.
     const g = game.current;
-    const sameGround = g && g.hole.course.terrain === hole.course.terrain && g.hole.course.strength === hole.course.strength && g.hole.islandGreen === hole.islandGreen;
+    const sameGround = g && g.hole.course.terrain === hole.course.terrain && g.hole.course.strength === hole.course.strength && g.hole.feature === hole.feature;
     if (g && sameGround && g.mode === mode && g.hole.seed === hole.seed) g.hole = hole;
     else game.current = newGame(hole, mode);
   }, [hole, mode]);
@@ -863,10 +852,10 @@ export default function GolfMockup() {
       ...(green && { green }),
       ...(slopes.join() !== PLAY_LOOKS.join() && { slopes: slopes.join(",") || "none" }),
       ...(coursePick && { terrain: coursePick.terrain, strength: String(coursePick.strength) }),
-      ...(islandPick !== null && { island: islandPick ? "1" : "0" }),
+      ...(featurePick && { type: featurePick }),
     }).toString();
     window.history.replaceState(null, "", query ? `?${query}` : window.location.pathname);
-  }, [seed, mode, skyPick, green, slopes, coursePick, islandPick]);
+  }, [seed, mode, skyPick, green, slopes, coursePick, featurePick]);
 
   React.useEffect(() => {
     const wrap = wrapRef.current;
@@ -1262,30 +1251,31 @@ export default function GolfMockup() {
                   />
                   <Choices
                     label={hole.course.terrain === "mountains" ? "Hills" : "Fairway"}
-                    items={hole.course.terrain === "mountains" ? HILLS : FAIRWAYS}
-                    value={FAIRWAYS.find((f) => Number(f.value) === hole.course.strength)?.value ?? ""}
+                    items={strengthChoices(hole.course.terrain)}
+                    value={String(hole.course.strength)}
                     onPick={(v) => setCoursePick({ ...hole.course, strength: Number(v) })}
                   />
+                  <Typography variant="caption" sx={{ fontFamily: FONT_STACK }}>
+                    Hole type: {FEATURE_ODDS[hole.feature].about}
+                  </Typography>
                   <Choices
-                    label="Island green"
-                    items={[
-                      { value: "on", label: "Island green" },
-                      { value: "off", label: "No island" },
-                    ]}
-                    value={hole.islandGreen ? "on" : "off"}
-                    onPick={(v) => setIslandPick(v === "on")}
+                    label="Hole type"
+                    items={FEATURES.filter((f) => featureFits(f, hole.course)).map((f) => ({ value: f, label: FEATURE_ODDS[f].name }))}
+                    value={hole.feature}
+                    onPick={setFeaturePick}
                   />
-                  {coursePick || islandPick !== null ? (
+                  {coursePick || featurePick || green ? (
                     <Button
                       size="small"
                       variant="text"
                       onClick={() => {
                         setCoursePick(null);
-                        setIslandPick(null);
+                        setFeaturePick(null);
+                        setGreen(null);
                       }}
                       sx={{ color: ACCENT, alignSelf: "flex-start" }}
                     >
-                      Back to the day&apos;s own course
+                      Back to the day&apos;s own hole
                     </Button>
                   ) : null}
                   <Typography variant="caption" sx={{ fontFamily: FONT_STACK }}>
@@ -1294,8 +1284,8 @@ export default function GolfMockup() {
                   <Choices
                     label="Green slopes"
                     items={[{ value: "flat", label: "Flat" }, ...GREEN_SHAPES.map((s) => ({ value: s, label: GREEN_NAMES[s].name }))]}
-                    value={green ?? "flat"}
-                    onPick={(v) => setGreen(v === "flat" ? null : v)}
+                    value={hole.contour?.shape ?? "flat"}
+                    onPick={setGreen}
                   />
                   <Typography variant="caption" sx={{ fontFamily: FONT_STACK }}>
                     Show slopes with

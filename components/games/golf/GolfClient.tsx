@@ -6,3 +6,4 @@ import dynamic from "next/dynamic";
 export const GolfMockupGame = dynamic(() => import("./GolfMockup"), { ssr: false });
 export const GolfSoundLab = dynamic(() => import("./SoundLab"), { ssr: false });
 export const GolfSlopeLab = dynamic(() => import("./SlopeLab"), { ssr: false });
+export const GolfHoleLab = dynamic(() => import("./HoleLab"), { ssr: false });

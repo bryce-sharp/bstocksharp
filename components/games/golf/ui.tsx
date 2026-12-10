@@ -9,6 +9,8 @@ export const INK = "#d8deea";
 export const MUTED = "#9aa3b5";
 export const LINE = "#2a3142";
 export const ACCENT = "#9be27a";
+/** The dark green behind a map of the hole. */
+export const MAP_BG = "#06100a";
 
 /** A row of small buttons where one is picked; the picked one is filled and pressed, not only a different color. */
 export function Choices<T extends string>({ items, value, onPick, label }: { items: readonly { value: T; label: string }[]; value: T; onPick: (v: T) => void; label?: string }) {
