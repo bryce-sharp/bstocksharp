@@ -114,7 +114,7 @@ function paint(canvas: HTMLCanvasElement, looks: readonly SlopeLook[], scene: Sc
   drawFlow(frame, view, dots);
   if (!roll) {
     drawPuttLine(frame, view.cam, line);
-    drawAim(frame, view.cam, ball, aim, quarterCarries(hole, ball, PUTTER));
+    drawAim(frame, view.cam, ball, aim, quarterCarries(hole, ball, PUTTER, aim));
   }
   drawFlag(frame, view.cam, hole, time);
   drawGolfer(frame, view.cam, ball, GOLFERS.address);
@@ -124,7 +124,7 @@ function paint(canvas: HTMLCanvasElement, looks: readonly SlopeLook[], scene: Sc
     hole,
     ball,
     aim: roll ? null : aim,
-    marks: quarterCarries(hole, ball, PUTTER),
+    marks: quarterCarries(hole, ball, PUTTER, aim),
     samples: roll?.shot.samples ?? null,
     upTo,
     history: [],

@@ -23,7 +23,7 @@ import Link from "@/components/shared/AppLink";
 import { useFloatingHeader } from "@/components/shared/SlidingHeader";
 import { visuallyHidden } from "@/components/shared/visuallyHidden";
 import { todayKey } from "@/components/games/daily";
-import { FONT_STACK, drawCells } from "@/components/misc/winter/canvas";
+import { FONT_STACK, arrowCell, drawCells } from "@/components/misc/winter/canvas";
 import { Grid, clamp, type Rgb } from "@/components/misc/winter/paint";
 import { audio, audioRunning, holdAudio } from "@/components/games/audio";
 import {
@@ -36,6 +36,7 @@ import {
   generateHole,
   generateRange,
   practiceSpot,
+  reliefAt,
   surfaceAt,
   surfaceName,
   toward,
@@ -54,10 +55,11 @@ import {
   CLUBS,
   PUTTER,
   SAMPLE_HZ,
+  STUCK,
   arcOf,
   isChip,
   isPunch,
-  plannedCarry,
+  landingCarry,
   previewFlight,
   quarterCarries,
   readGreen,
@@ -65,7 +67,9 @@ import {
   strike,
   suggestAim,
   suggestClub,
+  unplayable,
   type Ball,
+  type Drop,
   type Shot,
 } from "./shot";
 import { TIMES, WEATHERS, describeSky, effectsOf, type Conditions } from "./sky";
@@ -143,6 +147,10 @@ type Game = {
   noticeUntil: number;
   /** The last swing stopped inside the pure window. */
   pure: boolean;
+  /** Where the last stroke was played from, for an unplayable ball played again from there; null before the first. */
+  last: Ball | null;
+  /** Until when a second U press or tap declares the ball unplayable; the first only asks, so a stray press never costs a stroke. */
+  dropUntil: number;
 };
 
 function startBall(hole: Hole, mode: Mode): Ball {
@@ -157,7 +165,7 @@ function newGame(hole: Hole, mode: Mode, intro = mode === "hole"): Game {
   const club = suggestClub(hole, ball);
   const aim = suggestAim(hole, ball, club);
   const phase: Phase = intro ? "intro" : "aim";
-  return { hole, mode, ball, strokes: 0, aim, club, phase, phaseAt: 0, power: 0, shot: null, note: "", message: "", history: [], notice: "", noticeUntil: 0, pure: false };
+  return { hole, mode, ball, strokes: 0, aim, club, phase, phaseAt: 0, power: 0, shot: null, note: "", message: "", history: [], notice: "", noticeUntil: 0, pure: false, last: null, dropUntil: 0 };
 }
 
 function meterAt(g: Game, now: number): number {
@@ -177,6 +185,18 @@ const toPinText = (g: Game) => {
   const d = dist(g.ball, g.hole.pin);
   return g.club === PUTTER ? `${Math.round(d * 3)} FT` : `${Math.round(d)} YD`;
 };
+
+/** How many yards higher the pin stands than the ball on a mountain hole; a putt reads its rise from the green instead. */
+const climbOf = (g: Game) => (g.club === PUTTER ? 0 : Math.round(reliefAt(g.hole, g.hole.pin.x, g.hole.pin.y) - reliefAt(g.hole, g.ball.x, g.ball.y)));
+
+/** The climb to the pin in words, such as "8 YD UP"; empty when it is under 2 yards. */
+const climbText = (g: Game) => {
+  const climb = climbOf(g);
+  return Math.abs(climb) < 2 ? "" : `${Math.abs(climb)} YD ${climb > 0 ? "UP" : "DOWN"}`;
+};
+
+/** How far a full swing of the club in hand comes down along the aim: on a hill, shorter uphill and longer downhill. */
+const fullCarry = (g: Game) => landingCarry(g.hole, g.ball, g.aim, g.club, 1);
 
 /** Swings with the meter stopped at `at`: above the impact line is early and slices, below it is late and hooks. */
 function swing(g: Game, at: number, now: number) {
@@ -210,7 +230,7 @@ function finishShot(g: Game, now: number) {
     g.phase = "result";
     const left = Math.round(dist(shot.rest, g.hole.pin) * 3);
     const tree = shot.tree !== null ? "Off a tree: " : "";
-    g.message = shot.penalty ? "In the water" : shot.holed ? "In the hole!" : tree + (g.mode === "range" ? rangeResult(g, shot) : `${left} ft from the pin`);
+    g.message = shot.penalty !== null ? `In the ${surfaceName(g.hole, shot.penalty).toLowerCase()}` : shot.holed ? "In the hole!" : tree + (g.mode === "range" ? rangeResult(g, shot) : `${left} ft from the pin`);
     return;
   }
   if (shot.holed) {
@@ -220,15 +240,21 @@ function finishShot(g: Game, now: number) {
   }
   g.phase = "result";
   const moved = dist(g.ball, shot.rest);
-  g.message = shot.penalty
-    ? "In the water: drop, plus one stroke"
+  g.message = shot.penalty !== null
+    ? `In the ${surfaceName(g.hole, shot.penalty).toLowerCase()}: drop, plus one stroke`
     : g.club === PUTTER
       ? `${Math.round(dist(shot.rest, g.hole.pin) * 3)} ft left`
       : `${shot.tree !== null ? "Off a tree: " : ""}${surfaceName(g.hole, shot.lie)}, ${Math.round(moved)} yd`;
 }
 
 function advance(g: Game) {
-  const shot = g.shot!;
+  const shot = g.shot;
+  if (!shot) {
+    // An unplayable drop has already moved the ball.
+    g.phase = "aim";
+    g.message = "";
+    return;
+  }
   if (g.mode !== "hole") {
     g.history = [...g.history, shot.rest].slice(-HISTORY);
     g.shot = null;
@@ -241,13 +267,39 @@ function advance(g: Game) {
     g.aim = suggestAim(g.hole, g.ball, g.club);
     return;
   }
-  if (shot.penalty) g.strokes += 1;
+  if (shot.penalty !== null) g.strokes += 1;
+  g.last = g.ball;
   g.ball = { ...shot.rest, lie: shot.lie };
   g.club = suggestClub(g.hole, g.ball);
   g.aim = suggestAim(g.hole, g.ball, g.club);
   g.shot = null;
   g.phase = "aim";
   g.message = "";
+}
+
+/** Holding an aim key or button turns at the normal speed for `after` ms, then speeds up to `fast` times over the next `ramp` ms. */
+const TURN = { after: 2000, ramp: 1000, fast: 6 };
+
+/** The game offers an unplayable ball only where the ball is stuck: in the trees or on rock. */
+const canDrop = (g: Game) => g.mode === "hole" && g.phase === "aim" && STUCK.has(g.ball.lie);
+
+/** Where an unplayable ball would go now, or null when the rule offers no clear spot. */
+const dropFor = (g: Game) => unplayable(g.hole, g.ball, g.last ?? { ...g.hole.tee, lie: Surface.Tee });
+
+/** Declares the ball unplayable: one penalty stroke, then the ball goes to `drop`. */
+function dropUnplayable(g: Game, drop: Drop, now: number) {
+  g.strokes += 1;
+  g.dropUntil = 0;
+  g.noticeUntil = 0;
+  g.ball = drop.ball;
+  g.club = suggestClub(g.hole, g.ball);
+  g.aim = suggestAim(g.hole, g.ball, g.club);
+  g.shot = null;
+  g.note = "";
+  g.phase = "result";
+  g.phaseAt = now;
+  const where = { beside: "drop beside the ball", back: `drop ${drop.back} yd back on the line`, last: "back to your last shot" }[drop.how];
+  g.message = `Unplayable: ${where}, plus one stroke`;
 }
 
 /** A press of space, a tap or the swing button; `now` is when the press happened, not when the page got to it. */
@@ -259,6 +311,7 @@ function press(g: Game, now: number) {
     g.phase = "power";
     g.phaseAt = now;
     g.noticeUntil = 0;
+    g.dropUntil = 0;
   } else if (g.phase === "power") {
     g.power = meterAt(g, now);
     g.phase = "accuracy";
@@ -286,7 +339,7 @@ function tick(g: Game, now: number) {
 
 /** The golfer's pose: the backswing follows the meter up and back down, then the finish holds while the ball flies. */
 function poseOf(g: Game, now: number): Pose {
-  if (g.club === PUTTER || g.phase === "aim") return "address";
+  if (g.club === PUTTER || g.phase === "aim" || !g.shot) return "address";
   if (g.phase === "power") return meterAt(g, now) > 0.35 ? "top" : "address";
   if (g.phase === "accuracy") return meterAt(g, now) > 0.25 ? "top" : "address";
   return "finish";
@@ -308,6 +361,8 @@ const LANDINGS: Record<SurfaceId, string> = {
   [Surface.Water]: "water",
   [Surface.Desert]: "sand",
   [Surface.Deep]: "rough",
+  [Surface.Rock]: "fairway",
+  [Surface.Chasm]: "rough",
 };
 
 const contactOf = (g: Game) =>
@@ -386,7 +441,60 @@ function windText(g: Game, short: boolean): string {
     ...(Math.abs(along) > 0.38 ? [along > 0 ? (short ? "HELPS" : "HELPING") : "AGAINST"] : []),
     ...(Math.abs(across) > 0.38 ? [across > 0 ? (short ? "L TO R" : "LEFT TO RIGHT") : short ? "R TO L" : "RIGHT TO LEFT"] : []),
   ];
-  return `WIND ${speed}${short ? "" : " MPH"}, ${words.join(", ")}`;
+  return `WIND ${speed}${short ? "" : " MPH"} ${windArrow(Math.atan2(across, along))}, ${words.join(", ")}`;
+}
+
+/** The arrow cell for a direction `turn` radians clockwise from straight up the screen. */
+const windArrow = (turn: number) => arrowCell(Math.round((Math.PI / 2 - turn) / (Math.PI / 4)));
+
+/** The wind dial's ring, round on cells 0.6 as wide as they are tall; the ^ on top is the way the golfer aims. */
+const DIAL = [
+  "   .-^-.   ",
+  " .'     '. ",
+  "/         \\",
+  "|    o    |",
+  "\\         /",
+  " '.     .' ",
+  "   '---'   ",
+];
+const DIAL_MID = { col: 5, row: 3 };
+
+type Step = [right: number, down: number, ch: string];
+const [RIGHT, UP_RIGHT, UP, DOWN, DOWN_RIGHT] = [0, 1, 2, 6, 7].map(arrowCell);
+/** The dial's hand for each sixteenth of a turn clockwise from the aim, from straight ahead to straight back, as steps from the middle; winds to the left mirror these. */
+const HANDS: Step[][] = [
+  [[0, -1, "|"], [0, -2, UP]],
+  [[0, -1, "|"], [1, -2, UP_RIGHT]],
+  [[1, -1, "/"], [2, -2, UP_RIGHT]],
+  [[1, 0, "-"], [2, 0, "'"], [3, -1, "-"], [4, -1, UP_RIGHT]],
+  [[1, 0, "-"], [2, 0, "-"], [3, 0, RIGHT]],
+  [[1, 0, "-"], [2, 0, "."], [3, 1, "-"], [4, 1, DOWN_RIGHT]],
+  [[1, 1, "\\"], [2, 2, DOWN_RIGHT]],
+  [[0, 1, "|"], [1, 2, DOWN_RIGHT]],
+  [[0, 1, "|"], [0, 2, DOWN]],
+];
+/** A hand character seen in a mirror, for a wind toward the left. */
+const mirrored = (ch: string) => (ch === "/" ? "\\" : ch === "\\" ? "/" : ch.charCodeAt(0) >= 128 ? arrowCell(132 - ch.charCodeAt(0)) : ch);
+
+/** The dial's box in the top left, under the settings button: the ring, then the speed under it. */
+const dialBox = (cellH: number): Rect => ({ x: 1, y: Math.ceil(62 / cellH), w: DIAL[0].length + 2, h: DIAL.length + 1 });
+
+/** The wind dial: a ring whose top is the aim, a hand from the middle the way the wind blows (to the nearest sixteenth of a turn), and the speed. */
+function drawWindDial(frame: Grid, box: Rect, g: Game) {
+  for (let row = box.y; row < box.y + box.h; row++) frame.ch.fill(32, row * frame.cols + box.x, row * frame.cols + box.x + box.w);
+  const x0 = box.x + 1;
+  const mid = { x: x0 + DIAL_MID.col, y: box.y + DIAL_MID.row };
+  DIAL.forEach((line, row) => text(frame, x0, box.y + row, line, DIM));
+  frame.put(mid.x, box.y, "^", AIM);
+  frame.put(mid.x, mid.y, "o", HUD);
+  const wind = windOf(g);
+  const speed = Math.round(wind.speed);
+  const label = speed ? `${speed} MPH` : "CALM";
+  text(frame, mid.x - Math.floor(label.length / 2), box.y + DIAL.length, label, HUD);
+  if (!speed) return;
+  const k = (((Math.round(Math.atan2(wind.across, wind.along) / (Math.PI / 8)) % 16) + 16) % 16);
+  const steps = k <= 8 ? HANDS[k] : HANDS[16 - k].map(([x, y, ch]): Step => [-x, y, mirrored(ch)]);
+  for (const [x, y, ch] of steps) frame.put(mid.x + x, mid.y + y, ch, HUD);
 }
 
 /** What the day's weather does to this shot, in words: a long form and a one-word form, or null on a day that changes nothing. */
@@ -442,13 +550,13 @@ function writeHud(frame: Grid, g: Game, now: number, touch: boolean) {
   const practice = { range: "RANGE", chip: "CHIPPING", putt: "PUTTING", hole: "" }[g.mode];
   const wide = practice
     ? [practice, `BALL ${stroke}`, ...(g.mode === "range" ? [] : [`TO PIN ${toPinText(g)}`]), windText(g, false)].join("   ")
-    : [`PAR ${g.hole.par}`, `${g.hole.length} YD`, `STROKE ${stroke}`, `TO PIN ${toPinText(g)}`, windText(g, false)].join("   ");
+    : [`PAR ${g.hole.par}`, `${g.hole.length} YD`, `STROKE ${stroke}`, `TO PIN ${toPinText(g)}${climbText(g) && `, ${climbText(g)}`}`, windText(g, false)].join("   ");
   const narrow = practice
     ? [practice, `BALL ${stroke}`, ...(g.mode === "range" ? [] : [`PIN ${toPinText(g)}`]), windText(g, true)].join("  ")
-    : [`PAR ${g.hole.par}`, `SHOT ${stroke}`, `PIN ${toPinText(g)}`, windText(g, true)].join("  ");
+    : [`PAR ${g.hole.par}`, `SHOT ${stroke}`, `PIN ${toPinText(g)}${climbText(g) && ` ${climbText(g)}`}`, windText(g, true)].join("  ");
   text(frame, 1, top, (wide.length <= cols - 2 ? wide : narrow).slice(0, cols - 2), HUD);
   const club = CLUBS[g.club];
-  const full = plannedCarry(g.hole, g.ball, g.club, 1);
+  const full = fullCarry(g);
   const punch = isPunch(g.ball, g.club);
   const name = `${club.name.toUpperCase()}${punch ? " PUNCH" : isChip(g.hole, g.ball, g.club) ? " CHIP" : ""}`;
   const reach = g.club === PUTTER ? `(4) ${Math.round(full * 3)} FT` : `(4) ${Math.round(full)} YD`;
@@ -484,7 +592,9 @@ function writeHud(frame: Grid, g: Game, now: number, touch: boolean) {
       : g.phase === "aim"
         ? now < g.noticeUntil
           ? fit(notice, notice.split(",")[0])
-          : fit(`${verb} TO SWING, 4 IS FULL POWER`, "4 IS FULL POWER", `${verb} TO SWING`)
+          : !touch && canDrop(g)
+            ? fit(`${verb} TO SWING, U: UNPLAYABLE`, "U: UNPLAYABLE")
+            : fit(`${verb} TO SWING, 4 IS FULL POWER`, "4 IS FULL POWER", `${verb} TO SWING`)
         : g.phase === "power"
           ? percent(meterAt(g, now))
           : g.phase === "accuracy"
@@ -507,15 +617,19 @@ function writeHud(frame: Grid, g: Game, now: number, touch: boolean) {
 }
 
 /** What a screen reader hears, since the canvas is one picture: the hole while aiming, the club, the green's read on a putt, and each shot's result. */
-function spoken(g: Game, read: Read): string {
+function spoken(g: Game, read: Read, now: number, touch: boolean): string {
   if (g.phase === "intro") return `The hole of the day: par ${g.hole.par}, ${g.hole.length} yards, ${g.hole.style.toLowerCase()}, ${describeSky(g.hole.sky).toLowerCase()}.`;
   if (g.phase === "result" || g.phase === "holed") return `${g.message}.`;
   if (g.phase !== "aim") return "";
+  if (now < g.noticeUntil) return `${g.notice}.`;
   const units = (yards: number) => (g.club === PUTTER ? `${Math.round(yards * 3)} feet` : `${Math.round(yards)} yards`);
   const wind = Math.round(Math.hypot(g.hole.wind.x, g.hole.wind.y));
-  const where = `${units(dist(g.ball, g.hole.pin))} to the pin from the ${surfaceName(g.hole, g.ball.lie).toLowerCase()}`;
+  const climb = climbOf(g);
+  const hill = Math.abs(climb) < 2 ? "" : `, ${Math.abs(climb)} yards ${climb > 0 ? "uphill" : "downhill"},`;
+  const where = `${units(dist(g.ball, g.hole.pin))} to the pin${hill} from the ${surfaceName(g.hole, g.ball.lie).toLowerCase()}`;
   const green = read ? ` The green: ${read.toLowerCase().replace(/\b1 ft\b/g, "1 foot").replaceAll(" ft", " feet")}.` : "";
-  return `Stroke ${g.strokes + 1}, ${where}, wind ${wind} miles an hour. ${CLUBS[g.club].name}, a full swing goes ${units(plannedCarry(g.hole, g.ball, g.club, 1))}.${green}`;
+  const stuck = canDrop(g) ? ` ${touch ? "Tap the drop button twice" : "Press U twice"} to declare it unplayable, for one stroke.` : "";
+  return `Stroke ${g.strokes + 1}, ${where}, wind ${wind} miles an hour. ${CLUBS[g.club].name}, a full swing goes ${units(fullCarry(g))}.${green}${stuck}`;
 }
 
 /** Space or Enter on a focused button, which the page's own key handler leaves alone. */
@@ -609,6 +723,12 @@ const FAIRWAYS: { value: string; label: string }[] = [
   { value: "0.5", label: "Islands" },
   { value: "1", label: "Tee and green" },
 ];
+/** In the mountains the same knob sets the size of the climbs and how often a chasm crosses the hole. */
+const HILLS: { value: string; label: string }[] = [
+  { value: "0", label: "Gentle hills" },
+  { value: "0.5", label: "Big climbs" },
+  { value: "1", label: "Chasms" },
+];
 
 /** A green shape from the URL; with no shape the green is flat. */
 function startGreen(): GreenShape | null {
@@ -673,6 +793,7 @@ export default function GolfMockup() {
   const wrapRef = React.useRef<HTMLDivElement>(null);
   const statusRef = React.useRef<HTMLDivElement>(null);
   const toolsRef = React.useRef<HTMLDivElement>(null);
+  const dropRef = React.useRef<HTMLButtonElement>(null);
   const canvasRef = React.useRef<HTMLCanvasElement>(null);
   /** The sound lab's picks once sound may play, or null while it is off or waiting for the first tap or key. */
   const picks = React.useRef<Picks | null>(null);
@@ -791,6 +912,7 @@ export default function GolfMockup() {
       tick(g, now);
       // The map's tap area and the slopes button stay hidden until the first frame, and out of the opening flyover.
       if (toolsRef.current) toolsRef.current.style.visibility = g.phase === "intro" ? "hidden" : "visible";
+      if (dropRef.current) dropRef.current.style.display = canDrop(g) && !live.current.fullMap ? "" : "none";
       if (picks.current) {
         hear(g, before, now, picks.current, ears.current);
         hearSky(g, picks.current, ears.current);
@@ -801,7 +923,7 @@ export default function GolfMockup() {
         const r = g.hole.contour && g.ball.lie === Surface.Green ? readGreen(g.hole, g.ball) : null;
         read = { hole: g.hole, at: ballAt, words: r && readWords(r) };
       }
-      const said = spoken(g, putting ? read.words : null);
+      const said = spoken(g, putting ? read.words : null, now, touch);
       if (said && statusRef.current && statusRef.current.textContent !== said) statusRef.current.textContent = said;
       const { fullMap: full, slopes: looks } = live.current;
       const { cols, rows } = screen;
@@ -835,7 +957,7 @@ export default function GolfMockup() {
       } else {
         composeView(view, frame, now / 1000);
         if (g.mode === "range") drawYardage(frame, view.cam, g.hole);
-        if (showAim) drawAim(frame, view.cam, g.ball, g.aim, quarterCarries(g.hole, g.ball, g.club));
+        if (showAim) drawAim(frame, view.cam, g.ball, g.aim, quarterCarries(g.hole, g.ball, g.club, g.aim));
         drawFlag(frame, view.cam, g.hole, now / 1000);
         drawGolfer(frame, view.cam, g.ball, GOLFERS[poseOf(g, now)]);
         if (flying && g.shot) drawBall(frame, view.cam, g.shot.samples, upTo, true, g.shot.tree);
@@ -845,7 +967,7 @@ export default function GolfMockup() {
         hole: g.hole,
         ball: g.ball,
         aim: showAim ? g.aim : null,
-        marks: quarterCarries(g.hole, g.ball, g.club),
+        marks: quarterCarries(g.hole, g.ball, g.club, g.aim),
         samples: flying ? (g.shot?.samples ?? null) : null,
         upTo,
         history: g.history,
@@ -861,8 +983,10 @@ export default function GolfMockup() {
           upTo,
         });
       }
+      const dial = full ? null : dialBox(screen.cellH);
+      if (dial) drawWindDial(frame, dial, g);
       writeHud(frame, g, now, touch);
-      draw(ctx, screen, frame, [box, ...(side && !putting ? [side] : [])], buckets);
+      draw(ctx, screen, frame, [box, ...(side && !putting ? [side] : []), ...(dial ? [dial] : [])], buckets);
     });
     return () => {
       cancelAnimationFrame(raf);
@@ -871,11 +995,15 @@ export default function GolfMockup() {
   }, [touch]);
 
   const sound = React.useCallback((id: string, c: string) => picks.current && playPick(picks.current, id, c), []);
+  const turning = React.useRef({ dir: 0, since: 0 });
   const aimBy = React.useCallback(
-    (dir: 1 | -1, big = false) => {
+    (dir: 1 | -1, big: boolean, at: number, held: boolean) => {
       const g = game.current;
       if (g?.phase !== "aim") return;
-      const step = ((g.club === PUTTER ? 0.25 : 1) * (big ? 5 : 1) * Math.PI) / 180;
+      const t = turning.current;
+      if (!held || t.dir !== dir) Object.assign(t, { dir, since: at });
+      const speed = 1 + (TURN.fast - 1) * clamp((at - t.since - TURN.after) / TURN.ramp, 0, 1);
+      const step = ((g.club === PUTTER ? 0.25 : 1) * (big ? 5 : 1) * speed * Math.PI) / 180;
       g.aim += dir * step;
       sound("aim", "step");
     },
@@ -921,22 +1049,53 @@ export default function GolfMockup() {
     if (picks.current) hear(g, before, at, picks.current, ears.current);
   }, []);
 
+  const dropNow = React.useCallback((at: number, tap: boolean) => {
+    const g = game.current;
+    if (!g || !canDrop(g)) return;
+    const drop = dropFor(g);
+    if (!drop) {
+      // No clear spot within the rule, so a penalty would leave the ball as stuck as it is.
+      g.notice = "No clear drop here, play it out";
+      g.noticeUntil = at + 2 * NOTICE_MS;
+      g.dropUntil = 0;
+    } else if (at < g.dropUntil) dropUnplayable(g, drop, at);
+    else {
+      g.notice = `${tap ? "Tap" : "Press U"} again to declare it unplayable, plus one stroke`;
+      g.noticeUntil = g.dropUntil = at + 2 * NOTICE_MS;
+    }
+    sound("ui", "click");
+  }, [sound]);
+
   React.useEffect(() => {
+    const left = (e: KeyboardEvent) => aimBy(-1, e.shiftKey, e.timeStamp, e.repeat);
+    const right = (e: KeyboardEvent) => aimBy(1, e.shiftKey, e.timeStamp, e.repeat);
+    const longer = () => clubBy(-1);
+    const shorter = () => clubBy(1);
     const actions: Record<string, (e: KeyboardEvent) => void> = {
       " ": (e) => swingNow(e.timeStamp),
       Enter: (e) => swingNow(e.timeStamp),
-      ArrowLeft: (e) => aimBy(-1, e.shiftKey),
-      ArrowRight: (e) => aimBy(1, e.shiftKey),
-      ArrowUp: () => clubBy(-1),
-      ArrowDown: () => clubBy(1),
+      // W, A, S and D work as the arrows; shift gives A and D their big steps.
+      ArrowLeft: left,
+      a: left,
+      A: left,
+      ArrowRight: right,
+      d: right,
+      D: right,
+      ArrowUp: longer,
+      w: longer,
+      W: longer,
+      ArrowDown: shorter,
+      s: shorter,
+      S: shorter,
       m: toggleMap,
       g: stepSlopes,
-      s: () => setSoundOn((v) => !v),
+      v: () => setSoundOn((v) => !v),
       n: newHole,
       t: () => setSeed(todayKey()),
       r: restart,
       h: () => setPanelOpen((v) => !v),
       i: replayIntro,
+      u: (e) => dropNow(e.timeStamp, false),
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
@@ -945,19 +1104,20 @@ export default function GolfMockup() {
       const action = actions[e.key];
       if (!action) return;
       e.preventDefault();
-      if (e.repeat && (e.key === " " || e.key === "Enter")) return;
+      // A held key repeats, so the swing and the unplayable ball each need a fresh press.
+      if (e.repeat && (e.key === " " || e.key === "Enter" || e.key === "u")) return;
       action(e);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [aimBy, clubBy, newHole, restart, replayIntro, stepSlopes, swingNow, toggleMap]);
+  }, [aimBy, clubBy, dropNow, newHole, restart, replayIntro, stepSlopes, swingNow, toggleMap]);
 
   const repeat = React.useRef<number | null>(null);
-  const hold = (act: () => void) => ({
+  const hold = (act: (held: boolean) => void) => ({
     onPointerDown: () => {
-      act();
+      act(false);
       const start = performance.now();
-      repeat.current = window.setInterval(() => performance.now() - start > 300 && act(), 50);
+      repeat.current = window.setInterval(() => performance.now() - start > 300 && act(true), 50);
     },
     onPointerUp: () => repeat.current !== null && window.clearInterval(repeat.current),
     onPointerLeave: () => repeat.current !== null && window.clearInterval(repeat.current),
@@ -1014,6 +1174,31 @@ export default function GolfMockup() {
                 }}
               >
                 <SlopesFace looks={slopes} />
+              </Button>
+            ) : null}
+            {touch ? (
+              <Button
+                ref={dropRef}
+                aria-label="Drop: declare the ball unplayable, plus one stroke"
+                {...keepFocus}
+                onClick={(e) => dropNow(e.timeStamp, true)}
+                style={{ display: "none" }}
+                sx={{
+                  ...controlSx,
+                  position: "absolute",
+                  // Beside the corner map, under the slopes button when the hole has one.
+                  left: mapAt.corner.left - 54,
+                  top: mapAt.corner.top + (hole.contour ? 46 : 0),
+                  width: 48,
+                  minWidth: 0,
+                  px: 0,
+                  fontSize: 12,
+                  pointerEvents: "auto",
+                  bgcolor: "rgba(5,8,11,0.75)",
+                  "&:hover": { bgcolor: "rgba(5,8,11,0.9)" },
+                }}
+              >
+                DROP
               </Button>
             ) : null}
           </Box>
@@ -1076,8 +1261,8 @@ export default function GolfMockup() {
                     onPick={(terrain) => setCoursePick({ ...hole.course, terrain })}
                   />
                   <Choices
-                    label="Fairway"
-                    items={FAIRWAYS}
+                    label={hole.course.terrain === "mountains" ? "Hills" : "Fairway"}
+                    items={hole.course.terrain === "mountains" ? HILLS : FAIRWAYS}
                     value={FAIRWAYS.find((f) => Number(f.value) === hole.course.strength)?.value ?? ""}
                     onPick={(v) => setCoursePick({ ...hole.course, strength: Number(v) })}
                   />
@@ -1158,7 +1343,7 @@ export default function GolfMockup() {
                 </Button>
               </Stack>
               <Typography variant="caption" sx={{ fontFamily: FONT_STACK, color: MUTED }}>
-                Keys: space or tap three times (start, power, accuracy), left and right aim (shift for big steps), up and down club, m or a tap on the map for the full map, g green slopes, s sound,
+                Keys: space or tap three times (start, power, accuracy), left and right aim (shift for big steps), up and down club, m or a tap on the map for the full map, g green slopes, u twice for an unplayable ball, v sound,
                 r restart, n new hole, t today, i intro, h this panel. Sound starts with your first key or tap.
               </Typography>
             </Stack>
@@ -1166,10 +1351,10 @@ export default function GolfMockup() {
         ) : null}
       </Box>
       <Stack direction="row" spacing={1} sx={{ p: 1, justifyContent: "center", borderTop: "1px solid #1a2030" }}>
-        <Button aria-label="Aim left" {...keepFocus} {...hold(() => aimBy(-1))} {...onKeys(() => aimBy(-1))} sx={controlSx}>
+        <Button aria-label="Aim left" {...keepFocus} {...hold((held) => aimBy(-1, false, performance.now(), held))} {...onKeys((e) => aimBy(-1, false, e.timeStamp, e.repeat))} sx={controlSx}>
           <ChevronLeftIcon />
         </Button>
-        <Button aria-label="Aim right" {...keepFocus} {...hold(() => aimBy(1))} {...onKeys(() => aimBy(1))} sx={controlSx}>
+        <Button aria-label="Aim right" {...keepFocus} {...hold((held) => aimBy(1, false, performance.now(), held))} {...onKeys((e) => aimBy(1, false, e.timeStamp, e.repeat))} sx={controlSx}>
           <ChevronRightIcon />
         </Button>
         <Button aria-label="Longer club" {...keepFocus} onClick={() => clubBy(-1)} sx={controlSx}>
