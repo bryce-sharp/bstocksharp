@@ -213,22 +213,23 @@ export function groundAt(h: Hole, x: number, y: number): Ground {
   // On an island course the tee, every island and the green sit in a ring of rough, and the gaps between them are the terrain's hazard.
   const islandCourse = h.course.strength > 0;
   if ((h.islandGreen || islandCourse) && inBlob(h.green, x, y, FRINGE + COLLAR)) return at(Surface.Rough);
+  const { islands } = h.fairway;
+  for (const f of islands) if (inBlob(f, x, y)) return at(Surface.Fairway);
+  if (islands.some((f) => inBlob(f, x, y, RING))) return at(Surface.Rough);
   for (const p of h.ponds) if (inBlob(p, x, y)) return at(Surface.Water);
   const wild = wildOf(h);
   if (near.dist === Infinity) return at(h.sea && farSea(h, x, y) ? Surface.Water : wild);
   if (Math.abs(near.along) < 4 && near.dist < TEE_HALF) return at(Surface.Tee);
-  const { islands } = h.fairway;
-  for (const f of islands) if (inBlob(f, x, y)) return at(Surface.Fairway);
   if (near.dist < fairwayHalf(h, near.along, x, y)) return at(Surface.Fairway);
+  if (lakes || islandCourse) {
+    const teeIsland = near.along > -12 && near.along < 14 && near.dist < 10;
+    if (teeIsland || near.dist < fairwayHalf(h, near.along, x, y, RING)) return at(Surface.Rough);
+  }
   if (h.sea) {
     const out = near.side * h.sea * near.dist;
     const shore = shoreAt(h, near.along);
     if (out > shore) return at(Surface.Water);
     if (out > shore - beachAt(h, near.along)) return at(Surface.Desert);
-  }
-  if (lakes || islandCourse) {
-    const teeIsland = near.along > -12 && near.along < 14 && near.dist < 10;
-    if (teeIsland || near.dist < fairwayHalf(h, near.along, x, y, RING) || islands.some((f) => inBlob(f, x, y, RING))) return at(Surface.Rough);
   }
   if (lakes) return at(near.dist < corridor(h, near.along, x, y) + 20 ? Surface.Water : Surface.Trees);
   if (near.dist < corridor(h, near.along, x, y)) return at(desert ? Surface.Desert : islandCourse ? Surface.Deep : Surface.Rough);
@@ -587,8 +588,8 @@ function build(seed: string, range: boolean, course: Course, island?: boolean): 
         angle: at.angle,
         wobble: 0.3,
       };
-      // On a desert or lake course the sand or water all around is already the hazard.
-      if (!desert && !lakes) bunkers.push(bunker);
+      // The desert's sand, a lake's water and the gaps between islands are already the hazard.
+      if (!desert && !lakes && course.strength <= 0) bunkers.push(bunker);
     }
   }
   if (plan.creek !== null) {

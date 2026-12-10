@@ -727,9 +727,10 @@ export default function GolfMockup() {
   }, [soundOn]);
 
   React.useEffect(() => {
-    // Trying another time or weather keeps the round going: same seed and mode means the same hole under a new sky.
+    // Trying another time or weather keeps the round going; another course changes the ground, so the round starts again.
     const g = game.current;
-    if (g && g.mode === mode && g.hole.seed === hole.seed) g.hole = hole;
+    const sameGround = g && g.hole.course.terrain === hole.course.terrain && g.hole.course.strength === hole.course.strength && g.hole.islandGreen === hole.islandGreen;
+    if (g && sameGround && g.mode === mode && g.hole.seed === hole.seed) g.hole = hole;
     else game.current = newGame(hole, mode);
   }, [hole, mode]);
 
@@ -740,9 +741,11 @@ export default function GolfMockup() {
       ...skyPick,
       ...(green && { green }),
       ...(slopes.join() !== PLAY_LOOKS.join() && { slopes: slopes.join(",") || "none" }),
+      ...(coursePick && { terrain: coursePick.terrain, strength: String(coursePick.strength) }),
+      ...(islandPick !== null && { island: islandPick ? "1" : "0" }),
     }).toString();
     window.history.replaceState(null, "", query ? `?${query}` : window.location.pathname);
-  }, [seed, mode, skyPick, green, slopes]);
+  }, [seed, mode, skyPick, green, slopes, coursePick, islandPick]);
 
   React.useEffect(() => {
     const wrap = wrapRef.current;

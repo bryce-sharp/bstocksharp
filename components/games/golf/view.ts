@@ -194,15 +194,15 @@ const LOOKS: Record<SurfaceId, Look> = {
   [Surface.Green]: { color: [0.52, 0.86, 0.4], chars: "_", map: "@" },
   [Surface.Sand]: { color: [0.94, 0.86, 0.64], chars: "*%%", map: "%" },
   [Surface.Water]: { color: [0.3, 0.52, 0.86], chars: "-~", map: "~" },
-  [Surface.Desert]: { color: [0.8, 0.64, 0.42], chars: ".:'", map: "." },
+  [Surface.Desert]: { color: [0.8, 0.64, 0.42], chars: ".`'", map: "." },
   [Surface.Deep]: { color: [0.46, 0.5, 0.26], chars: "/|\\", map: "w" },
 };
 /** Each terrain's looks: the desert's scrub, where parkland has trees, is dry brush with its own characters. */
 const TERRAIN_LOOKS: Record<Terrain, Record<SurfaceId, Look>> = {
   parkland: LOOKS,
   lakes: LOOKS,
-  coastal: { ...LOOKS, [Surface.Desert]: { color: [0.92, 0.84, 0.64], chars: ".:'", map: "." } },
-  desert: { ...LOOKS, [Surface.Trees]: { color: [0.46, 0.4, 0.26], chars: ",;v", map: "v" } },
+  coastal: { ...LOOKS, [Surface.Desert]: { color: [0.92, 0.84, 0.64], chars: ".`'", map: "." } },
+  desert: { ...LOOKS, [Surface.Trees]: { color: [0.46, 0.4, 0.26], chars: "iv", map: "v" } },
 };
 /** The mark for a tree that stands in play, on the map and in the side view. */
 const TREE_MARK: Record<Tree["kind"], { map: string; top: string; body: string; color: Rgb }> = {

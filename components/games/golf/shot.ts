@@ -178,8 +178,10 @@ function rollSamples(r: Roll, hop: number, putt: boolean): Sample[] {
 function drop(hole: Hole, from: Point, wet: Point): Point {
   const d = toward(heading(wet, from));
   let p = wet;
-  for (let k = 0; k < 400 && surfaceAt(hole, p.x, p.y) === Surface.Water; k++) p = { x: p.x + d.x * 0.5, y: p.y + d.y * 0.5 };
-  return { x: p.x + d.x * 2, y: p.y + d.y * 2 };
+  const steps = Math.ceil(dist(wet, from) / 0.5);
+  for (let k = 0; k < steps && surfaceAt(hole, p.x, p.y) === Surface.Water; k++) p = { x: p.x + d.x * 0.5, y: p.y + d.y * 0.5 };
+  const back = { x: p.x + d.x * 2, y: p.y + d.y * 2 };
+  return surfaceAt(hole, back.x, back.y) === Surface.Water ? from : back;
 }
 
 function wetShot(hole: Hole, samples: Sample[], landedAt: number, from: Point, wet: Point, tree: number | null = null): Shot {
