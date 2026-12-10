@@ -387,11 +387,14 @@ const BACK_LINE = 150;
 /** Lies a full swing can be played from: not in the woods, on rock, in a bunker or in a hazard. */
 const CLEAR: ReadonlySet<SurfaceId> = new Set([Surface.Tee, Surface.Fairway, Surface.Rough, Surface.Fringe, Surface.Green, Surface.Desert, Surface.Deep]);
 
+/** Lies a ball is stuck in: the game offers an unplayable ball from them, and never drops one back into them. */
+export const STUCK: ReadonlySet<SurfaceId> = new Set([Surface.Trees, Surface.Rock]);
+
 /** How an unplayable ball is played (Rule 19): dropped beside it, dropped back on the line from the hole through it, or played again from where the last stroke was. */
 export type Drop = { ball: Ball; how: "beside" | "back" | "last"; back: number };
 
-/** Where a ball declared unplayable is played from, for one penalty stroke: of the spots the rule allows, the clear lie nearest the hole, else the last stroke's spot. */
-export function unplayable(hole: Hole, ball: Point, last: Ball): Drop {
+/** Where a ball stuck in the trees or on rock and declared unplayable is played from, for one penalty stroke: of the spots the rule allows, the clear lie nearest the hole, or null when none is clear. */
+export function unplayable(hole: Hole, ball: Point, last: Ball): Drop | null {
   const toPin = dist(ball, hole.pin);
   const clear = (p: Point) => CLEAR.has(surfaceAt(hole, p.x, p.y)) && !hole.trees.some((t) => underTree(t, p));
   const spots: { p: Point; how: Drop["how"]; back: number }[] = [];
@@ -404,9 +407,11 @@ export function unplayable(hole: Hole, ball: Point, last: Ball): Drop {
   }
   const away = toward(heading(hole.pin, ball));
   for (let k = 1; k <= BACK_LINE; k++) spots.push({ p: { x: ball.x + away.x * k, y: ball.y + away.y * k }, how: "back", back: k });
-  spots.push({ p: last, how: "last", back: 0 });
-  const best = spots.filter((s) => clear(s.p)).sort((a, b) => dist(a.p, hole.pin) - dist(b.p, hole.pin))[0];
-  if (!best || best.how === "last") return { ball: last, how: "last", back: 0 };
+  const options = spots.filter((s) => clear(s.p));
+  if (!STUCK.has(last.lie)) options.push({ p: last, how: "last", back: 0 });
+  const best = options.sort((a, b) => dist(a.p, hole.pin) - dist(b.p, hole.pin))[0];
+  if (!best) return null;
+  if (best.how === "last") return { ball: last, how: "last", back: 0 };
   return { ball: { ...best.p, lie: surfaceAt(hole, best.p.x, best.p.y) }, how: best.how, back: best.back };
 }
 

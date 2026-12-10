@@ -55,6 +55,7 @@ import {
   CLUBS,
   PUTTER,
   SAMPLE_HZ,
+  STUCK,
   arcOf,
   isChip,
   isPunch,
@@ -68,6 +69,7 @@ import {
   suggestClub,
   unplayable,
   type Ball,
+  type Drop,
   type Shot,
 } from "./shot";
 import { TIMES, WEATHERS, describeSky, effectsOf, type Conditions } from "./sky";
@@ -278,13 +280,14 @@ function advance(g: Game) {
 /** Holding an aim key or button turns at the normal speed for `after` ms, then speeds up to `fast` times over the next `ramp` ms. */
 const TURN = { after: 2000, ramp: 1000, fast: 6 };
 
-/** Lies where the HUD and the screen reader offer an unplayable ball. */
-const STUCK: ReadonlySet<SurfaceId> = new Set([Surface.Trees, Surface.Rock]);
-const canDrop = (g: Game) => g.mode === "hole" && g.phase === "aim" && g.ball.lie !== Surface.Green;
+/** The game offers an unplayable ball only where the ball is stuck: in the trees or on rock. */
+const canDrop = (g: Game) => g.mode === "hole" && g.phase === "aim" && STUCK.has(g.ball.lie);
 
-/** Declares the ball unplayable: one penalty stroke, then the ball goes to the best spot the rule allows. */
-function dropUnplayable(g: Game, now: number) {
-  const drop = unplayable(g.hole, g.ball, g.last ?? { ...g.hole.tee, lie: Surface.Tee });
+/** Where an unplayable ball would go now, or null when the rule offers no clear spot. */
+const dropFor = (g: Game) => unplayable(g.hole, g.ball, g.last ?? { ...g.hole.tee, lie: Surface.Tee });
+
+/** Declares the ball unplayable: one penalty stroke, then the ball goes to `drop`. */
+function dropUnplayable(g: Game, drop: Drop, now: number) {
   g.strokes += 1;
   g.dropUntil = 0;
   g.noticeUntil = 0;
@@ -589,7 +592,7 @@ function writeHud(frame: Grid, g: Game, now: number, touch: boolean) {
       : g.phase === "aim"
         ? now < g.noticeUntil
           ? fit(notice, notice.split(",")[0])
-          : !touch && STUCK.has(g.ball.lie) && canDrop(g)
+          : !touch && canDrop(g)
             ? fit(`${verb} TO SWING, U: UNPLAYABLE`, "U: UNPLAYABLE")
             : fit(`${verb} TO SWING, 4 IS FULL POWER`, "4 IS FULL POWER", `${verb} TO SWING`)
         : g.phase === "power"
@@ -625,7 +628,7 @@ function spoken(g: Game, read: Read, now: number, touch: boolean): string {
   const hill = Math.abs(climb) < 2 ? "" : `, ${Math.abs(climb)} yards ${climb > 0 ? "uphill" : "downhill"},`;
   const where = `${units(dist(g.ball, g.hole.pin))} to the pin${hill} from the ${surfaceName(g.hole, g.ball.lie).toLowerCase()}`;
   const green = read ? ` The green: ${read.toLowerCase().replace(/\b1 ft\b/g, "1 foot").replaceAll(" ft", " feet")}.` : "";
-  const stuck = STUCK.has(g.ball.lie) && canDrop(g) ? ` ${touch ? "Tap the drop button twice" : "Press U twice"} to declare it unplayable, for one stroke.` : "";
+  const stuck = canDrop(g) ? ` ${touch ? "Tap the drop button twice" : "Press U twice"} to declare it unplayable, for one stroke.` : "";
   return `Stroke ${g.strokes + 1}, ${where}, wind ${wind} miles an hour. ${CLUBS[g.club].name}, a full swing goes ${units(fullCarry(g))}.${green}${stuck}`;
 }
 
@@ -909,7 +912,7 @@ export default function GolfMockup() {
       tick(g, now);
       // The map's tap area and the slopes button stay hidden until the first frame, and out of the opening flyover.
       if (toolsRef.current) toolsRef.current.style.visibility = g.phase === "intro" ? "hidden" : "visible";
-      if (dropRef.current) dropRef.current.style.display = STUCK.has(g.ball.lie) && canDrop(g) && !live.current.fullMap ? "" : "none";
+      if (dropRef.current) dropRef.current.style.display = canDrop(g) && !live.current.fullMap ? "" : "none";
       if (picks.current) {
         hear(g, before, now, picks.current, ears.current);
         hearSky(g, picks.current, ears.current);
@@ -1049,7 +1052,13 @@ export default function GolfMockup() {
   const dropNow = React.useCallback((at: number, tap: boolean) => {
     const g = game.current;
     if (!g || !canDrop(g)) return;
-    if (at < g.dropUntil) dropUnplayable(g, at);
+    const drop = dropFor(g);
+    if (!drop) {
+      // No clear spot within the rule, so a penalty would leave the ball as stuck as it is.
+      g.notice = "No clear drop here, play it out";
+      g.noticeUntil = at + 2 * NOTICE_MS;
+      g.dropUntil = 0;
+    } else if (at < g.dropUntil) dropUnplayable(g, drop, at);
     else {
       g.notice = `${tap ? "Tap" : "Press U"} again to declare it unplayable, plus one stroke`;
       g.noticeUntil = g.dropUntil = at + 2 * NOTICE_MS;
@@ -1095,7 +1104,8 @@ export default function GolfMockup() {
       const action = actions[e.key];
       if (!action) return;
       e.preventDefault();
-      if (e.repeat && (e.key === " " || e.key === "Enter")) return;
+      // A held key repeats, so the swing and the unplayable ball each need a fresh press.
+      if (e.repeat && (e.key === " " || e.key === "Enter" || e.key === "u")) return;
       action(e);
     };
     window.addEventListener("keydown", onKey);
