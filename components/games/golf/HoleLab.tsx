@@ -14,14 +14,13 @@ import TableRow from "@mui/material/TableRow";
 import Typography from "@mui/material/Typography";
 import { FONT_STACK, drawCells } from "@/components/misc/winter/canvas";
 import { Grid } from "@/components/misc/winter/paint";
-import { GREEN_NAMES, GREEN_SHAPES, TERRAINS, TERRAIN_NAMES, generateHole, strengthChoices, type Course, type Hole, type Terrain } from "./course";
+import { GREEN_NAMES, GREEN_SHAPES, TERRAINS, TERRAIN_NAMES, generateHole, strengthChoices, type Course, type GreenShape, type Hole, type Terrain } from "./course";
 import {
   CLIMBS,
   CLIMB_NAMES,
   COURSE_ODDS,
   FEATURES,
   FEATURE_ODDS,
-  GREEN_ODDS,
   GROUND_ODDS,
   PARS,
   PAR_ODDS,
@@ -31,6 +30,7 @@ import {
   climbWeights,
   featureFits,
   featureShares,
+  greenWeights,
   shapesFor,
   type Climb,
   type Feature,
@@ -72,7 +72,14 @@ function shapeOfPar(s: ShapeId): number {
   return sum(DAYS.map((d) => d.share * sum(FEATURES.map((f) => featureShares(par, d.course)[f] * drawn(f)))));
 }
 
-const GREEN_TOTAL = sum(GREEN_SHAPES.map((s) => GREEN_ODDS[s]));
+/** A green shape's share of every day's hole, since some hole types always have their own green. */
+function greenShare(s: GreenShape): number {
+  const drawn = (f: Feature) => {
+    const w = greenWeights(f);
+    return (w[s] ?? 0) / sum(GREEN_SHAPES.map((t) => w[t] ?? 0));
+  };
+  return sum(DAYS.map((d) => d.share * sum(PARS.map((p) => parShare(p) * sum(FEATURES.map((f) => featureShares(p, d.course)[f] * drawn(f)))))));
+}
 
 /** Each climb's share of a course's holes over every par and hole type, in words, such as "Rolling 55%, Downhill 27%". */
 function climbWords(course: Course): string {
@@ -107,6 +114,10 @@ function whereWords(f: Feature): string {
     row.wholeFairway && "needs the full fairway",
     row.bent && "bent holes only",
     row.chasm && "a chasm in the mountains, none on Gentle hills",
+    row.shape && `its own shape: ${SHAPE_ODDS[row.shape].name}`,
+    row.green && `always a ${GREEN_NAMES[row.green].name} green`,
+    row.climb && `always ${CLIMB_NAMES[row.climb]}`,
+    row.noTerraces && "no terraces in the mountains",
   ]
     .filter(Boolean)
     .join("; ");
@@ -308,7 +319,7 @@ export default function HoleLab() {
           </Table>
         </Section>
 
-        <Section title="Green" about="How often each green shape comes up. Every green has slopes to read.">
+        <Section title="Green" about="How often each green shape comes up over every day. Every green has slopes to read, and a Redan or an Alps hole always has its own.">
           <Table size="small">
             <TableHead>
               <TableRow>
@@ -324,7 +335,7 @@ export default function HoleLab() {
                 <TableRow key={s}>
                   <TableCell sx={cellSx}>{GREEN_NAMES[s].name}</TableCell>
                   <TableCell sx={cellSx} align="right">
-                    {pct(GREEN_ODDS[s] / GREEN_TOTAL)}
+                    {pct(greenShare(s))}
                   </TableCell>
                   <TableCell sx={{ ...cellSx, color: MUTED }}>{GREEN_NAMES[s].about}</TableCell>
                 </TableRow>

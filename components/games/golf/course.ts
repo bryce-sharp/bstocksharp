@@ -8,7 +8,6 @@ import {
   COURSE_ODDS,
   FEATURES,
   FEATURE_ODDS,
-  GREEN_ODDS,
   GROUND_ODDS,
   PARS,
   PAR_ODDS,
@@ -18,6 +17,7 @@ import {
   climbWeights,
   featureFits,
   featureWeight,
+  greenWeights,
   shapesFor,
   type Climb,
   type Feature,
@@ -98,7 +98,7 @@ export type ContourPart =
   /** A ramp up to a higher level, rising `h` toward `angle` over about `w` yards each side of `at`. */
   | { kind: "step"; at: Point; angle: number; w: number; h: number };
 
-export const GREEN_SHAPES = ["tilted", "tiers", "ridge", "bowl", "crown", "double"] as const;
+export const GREEN_SHAPES = ["tilted", "tiers", "ridge", "bowl", "crown", "double", "swale"] as const;
 export type GreenShape = (typeof GREEN_SHAPES)[number];
 export const GREEN_NAMES: Record<GreenShape, { name: string; about: string }> = {
   tilted: { name: "Tilted", about: "The whole green leans one way." },
@@ -107,6 +107,7 @@ export const GREEN_NAMES: Record<GreenShape, { name: string; about: string }> = 
   bowl: { name: "Bowl", about: "A dip in the middle that gathers the ball." },
   crown: { name: "Crown", about: "A dome that sends the ball off toward the edges." },
   double: { name: "Double break", about: "A lean, plus a rise to one side." },
+  swale: { name: "Swale", about: "A deep dip across the middle, as on a Biarritz green. A putt over it runs down and climbs back up." },
 };
 /** A green's rises and dips, a few feet high, which make putts break; `low` and `high` are the lowest and highest ground on the green and fringe. */
 export type Contour = { shape: GreenShape; parts: ContourPart[]; low: number; high: number };
@@ -374,9 +375,9 @@ export function slopeAt(h: Hole, x: number, y: number): Point {
   return { x: (heightAt(h, x + e, y) - heightAt(h, x - e, y)) / (2 * e), y: (heightAt(h, x, y + e) - heightAt(h, x, y - e)) / (2 * e) };
 }
 
-/** A green's slopes for a shape; real greens lean 1 to 3 percent, and a tier rises about a foot. */
-function makeParts(g: Blob, shape: GreenShape, rng: Rng): ContourPart[] {
-  const up = rng.next() * Math.PI * 2;
+/** A green's slopes for a shape; real greens lean 1 to 3 percent, and a tier rises about a foot. `uphill` fixes the direction the green rises toward. */
+function makeParts(g: Blob, shape: GreenShape, rng: Rng, uphill?: number): ContourPart[] {
+  const up = uphill ?? rng.next() * Math.PI * 2;
   const size = Math.min(g.rx, g.ry);
   const lean = (grade: number, angle = up): ContourPart => ({ kind: "tilt", grade: { x: Math.sin(angle) * grade, y: Math.cos(angle) * grade } });
   const off = (share: number, angle: number): Point => ({ x: Math.sin(angle) * size * share, y: Math.cos(angle) * size * share });
@@ -388,6 +389,7 @@ function makeParts(g: Blob, shape: GreenShape, rng: Rng): ContourPart[] {
     bowl: () => [lean(0.006), { kind: "bump", at: off(rng.next() * 0.3, up), r: size * 0.75, h: -(0.3 + rng.next() * 0.08) }],
     crown: () => [{ kind: "bump", at: off(rng.next() * 0.3, up), r: size * 0.8, h: 0.33 + rng.next() * 0.08 }],
     double: () => [lean(0.016), { kind: "bump", at: off(0.5, up + (side * Math.PI) / 2), r: size * 0.5, h: 0.24 }],
+    swale: () => [lean(0.006), { kind: "ridge", at: off((rng.next() - 0.5) * 0.4, g.angle), angle: g.angle + Math.PI / 2, w: 3.5 + rng.next(), h: -(0.4 + rng.next() * 0.1) }],
   };
   return parts[shape]();
 }
@@ -395,7 +397,9 @@ function makeParts(g: Blob, shape: GreenShape, rng: Rng): ContourPart[] {
 /** The same hole with a green of this shape, or flat; a hole and a shape always give the same slopes. */
 export function withGreen(h: Hole, shape: GreenShape | null): Hole {
   if (!shape) return { ...h, contour: null };
-  const contour: Contour = { shape, parts: makeParts(h.green, shape, makeRng(`green:${h.seed}:${shape}`)), low: Infinity, high: -Infinity };
+  // A Redan's green rises toward its near end, so it falls away from the tee.
+  const uphill = h.feature === "redan" ? h.green.angle + Math.PI : undefined;
+  const contour: Contour = { shape, parts: makeParts(h.green, shape, makeRng(`green:${h.seed}:${shape}`), uphill), low: Infinity, high: -Infinity };
   const sloped = { ...h, contour };
   // The wobbly edge reaches at most half again past the green's radius.
   const reach = (Math.max(h.green.rx, h.green.ry) + FRINGE) * 1.5;
@@ -488,6 +492,8 @@ function layout(rng: Rng, id: ShapeId): Layout {
     }
     case "long5":
       return straight([[520 + rng.int(50), wiggle()]], "LONG AND STRAIGHT");
+    case "drivable":
+      return straight([[250 + rng.int(25), (rng.next() - 0.5) * 0.25]], "", 0);
   }
 }
 
@@ -628,6 +634,17 @@ function bunkerBeside(green: Blob, phi: number, rb: number): Blob {
   return { x: green.x + Math.sin(a) * reach, y: green.y + Math.cos(a) * reach, rx: rb * 1.7, ry: rb, angle: a, wobble: 0.35 };
 }
 
+/** Yards from the tee to where the hole turns most, between `lo` and `hi`. */
+function sharpestTurn(h: Hole, lo: number, hi: number): number {
+  let best = lo;
+  let most = -1;
+  for (let s = lo; s <= hi; s += 5) {
+    const turn = Math.abs(Math.sin(pointAlong(h, s + 25).angle - pointAlong(h, s - 25).angle));
+    if (turn > most) [best, most] = [s, turn];
+  }
+  return best;
+}
+
 /** Builds a feature's water, sand, trees or land onto a hole, and says it in words for the hole's style. A chasm, and the lone tree, are added elsewhere. `bend` is the side the hole turns toward, or 0. */
 function shapeFeature(h: Hole, feature: Feature, bend: -1 | 0 | 1, rng: Rng): string {
   const { green, length } = h;
@@ -639,7 +656,10 @@ function shapeFeature(h: Hole, feature: Feature, bend: -1 | 0 | 1, rng: Rng): st
     case "none":
     case "chasm":
     case "loneTree":
+    case "hogsBack":
       return "";
+    case "alps":
+      return "ALPS";
     case "creek": {
       const at = pointAlong(h, length - 70 - rng.next() * 60);
       h.ponds.push({ x: at.x, y: at.y, rx: half + 32, ry: 3 + rng.next() * 2, angle: at.angle, wobble: 0.25 });
@@ -770,6 +790,43 @@ function shapeFeature(h: Hole, feature: Feature, bend: -1 | 0 | 1, rng: Rng): st
       h.streams.push(makeStream(h, pts, 2.5 + rng.next()));
       return "WINDING CREEK";
     }
+    case "redan": {
+      // The green turns away to one side: a deep bunker guards its front on that side, and an apron of fairway short of its near end feeds the ball on.
+      const turn = Math.sin(green.angle - pointAlong(h, length).angle) < 0 ? -1 : 1;
+      h.bunkers.length = 0;
+      h.bunkers.push(bunkerBeside(green, turn * (Math.PI / 2 - 0.35), 5 + rng.next() * 1.5));
+      if (rng.next() < 0.5) h.bunkers.push(bunkerBeside(green, -turn * (Math.PI / 2 - 0.5), 3 + rng.next()));
+      const f = toward(green.angle);
+      const reach = green.ry + FRINGE + 6;
+      h.land.push({ x: green.x - f.x * reach, y: green.y - f.y * reach, rx: 8, ry: 12, angle: green.angle, wobble: 0.2 });
+      return "REDAN";
+    }
+    case "cape": {
+      // A lake inside the bend, along the fairway's edge: the drive that cuts the corner carries some of it.
+      const at = sharpestTurn(h, 120, Math.min(300, length - 80));
+      const rx = 24 + rng.next() * 8;
+      const ry = 50 + rng.next() * 20;
+      // It moves out from the fairway's edge until the middle line stays dry, so the way round never crosses water.
+      const place = (out: number): Blob => ({ ...aside(h, at, side * out), rx, ry, wobble: 0.25 });
+      let out = half + 2 + rx * 0.9;
+      while (out < half + 60 && h.path.some((p) => inBlob(place(out), p.x, p.y, half * 0.4))) out += 3;
+      const pond = place(out);
+      h.ponds.push(pond);
+      h.bunkers = h.bunkers.filter((b) => !inBlob(pond, b.x, b.y, Math.max(b.rx, b.ry)));
+      return "CAPE";
+    }
+    case "drivable": {
+      // A green behind a gate of two bunkers with water along one side, and a wide fairway to lay up to that narrows near the green.
+      h.bunkers.length = 0;
+      for (const s of [-1, 1]) h.bunkers.push(bunkerBeside(green, Math.PI + s * (0.55 + rng.next() * 0.2), 3.5 + rng.next() * 1.5));
+      const narrow = 7;
+      if (h.course.terrain !== "lakes") {
+        const rx = 8 + rng.next() * 3;
+        h.ponds.push({ ...aside(h, front - 8, side * (narrow + 2 + rx)), rx, ry: 18 + rng.next() * 8, wobble: 0.3 });
+      }
+      h.fairway.bulges.push({ at: 175, len: 25, by: 6 + rng.next() * 4 }, { at: front - 28, len: 12, by: narrow - half });
+      return "DRIVABLE PAR 4";
+    }
   }
 }
 
@@ -798,11 +855,16 @@ function build(seed: string, range: boolean, course: Course, asked?: Feature): H
   const length = Math.round(along[behind.length + middle.length - 1]);
 
   const green: Blob = { ...end, rx: 11 + rng.next() * 4, ry: 12 + rng.next() * 6, angle: last, wobble: 0.18 };
+  if (feature === "redan") {
+    // A long, narrow green turned 35 to 50 degrees off the line of play.
+    const turn = makeRng(`golf-redan:${seed}`);
+    Object.assign(green, { rx: 8 + turn.next() * 1.5, ry: 17 + turn.next() * 4, angle: last + (turn.next() < 0.5 ? -1 : 1) * (0.6 + turn.next() * 0.25) });
+  }
   const pinAcross = (rng.next() - 0.5) * 1.2 * green.rx * 0.6;
   const pinAlong = (rng.next() - 0.5) * 1.2 * green.ry * 0.55;
   const pin = {
-    x: end.x + Math.cos(last) * pinAcross + Math.sin(last) * pinAlong,
-    y: end.y - Math.sin(last) * pinAcross + Math.cos(last) * pinAlong,
+    x: end.x + Math.cos(green.angle) * pinAcross + Math.sin(green.angle) * pinAlong,
+    y: end.y - Math.sin(green.angle) * pinAcross + Math.cos(green.angle) * pinAlong,
   };
   const half = range ? 32 : par === 3 ? 9 : 13 + rng.int(6);
   const from = range ? 6 : par === 3 ? length - 55 : 25 + rng.int(35);
@@ -831,7 +893,8 @@ function build(seed: string, range: boolean, course: Course, asked?: Feature): H
     contour: null,
     islandGreen,
     collar: islandGreen || feature === "peninsula",
-    sea: coastal ? seaSide(seed, first, last) : 0,
+    // A cape on the coast is a cove of the ocean, on the inside of the bend.
+    sea: coastal ? (feature === "cape" && plan.bend ? plan.bend : seaSide(seed, first, last)) : 0,
     relief: null,
     bunkers,
     ponds,
@@ -919,7 +982,7 @@ function build(seed: string, range: boolean, course: Course, asked?: Feature): H
     const y = at.y - Math.sin(at.angle) * out;
     if (surfaceAt(hole, x, y) === offPath) hole.trees.push({ x, y, height: tall(12, 8), seed: rng.int(1e9), kind });
   }
-  if (plan.guard) {
+  if (plan.guard && feature !== "cape") {
     // One tall tree at the inside edge of the bend, right where a shot cutting the corner wants to go, and a few behind it.
     const { at, side } = plan.guard;
     for (let k = 3 + rng.int(2); k > 0; k--) {
@@ -945,7 +1008,8 @@ function build(seed: string, range: boolean, course: Course, asked?: Feature): H
   const lone = feature === "loneTree" ? `LONE ${{ pine: "PINE", cactus: "CACTUS", palm: "PALM" }[kind]}` : "";
   const climb = ground && ground.climb !== "rolling" ? CLIMB_NAMES[ground.climb].toUpperCase() : "";
   hole.style = [terrain, climb, plan.shape, chasmWord || word || lone].filter(Boolean).join(", ");
-  return range ? hole : withGreen(hole, byWeight(GREEN_SHAPES, (s) => GREEN_ODDS[s], makeRng(`golf-green:${seed}`).next()));
+  const greens = greenWeights(feature);
+  return range ? hole : withGreen(hole, byWeight(GREEN_SHAPES, (s) => greens[s] ?? 0, makeRng(`golf-green:${seed}`).next()));
 }
 
 /** How steeply a stretch of the middle line climbs between banks, at most, in yards per yard. */
@@ -988,6 +1052,8 @@ type GroundPlan = {
   rock: boolean;
   /** True when lakes or the sea lie level at height zero, with the land never below them. */
   level: boolean;
+  /** A hog's back: the middle of the hole rises `h` yards over `top` yards each side of its line and falls away over `fall` yards past that, for `len` yards each side of `at` along the hole. */
+  ridge: { at: number; len: number; top: number; fall: number; h: number } | null;
 };
 
 /** A hole's ground from the course's row of `GROUND_ODDS`: a little height on the lowland courses, real hills in the mountains, where a chasm feature (a chasm, cliff to cliff, or a diagonal carry) also cuts its chasm. */
@@ -997,7 +1063,9 @@ function groundPlan(h: Hole, course: Course, from: number, feature: Feature, ben
   const crossing = mountains && FEATURE_ODDS[feature].chasm === true;
   const weights = climbWeights(course, feature);
   const climb = byWeight(CLIMBS, (c) => weights[c] ?? 0, rng.next());
-  const keys = climbKeys(h, climb, climbSize(course), row.box, from, rng);
+  const keys = climbKeys(h, climb, climbSize(course), row.box, from, feature === "alps", rng);
+  const ridge =
+    feature === "hogsBack" ? { at: clamp(205 + 30 * rng.next(), 170, h.length - 140), len: 25 + 15 * rng.next(), top: 8 + 3 * rng.next(), fall: 14 + 4 * rng.next(), h: 4.5 + 1.5 * rng.next() } : null;
   if (!mountains) {
     // Low rises on both sides of the hole, and a fairway that leans a little.
     const level = course.terrain === "lakes" || course.terrain === "coastal";
@@ -1005,7 +1073,7 @@ function groundPlan(h: Hole, course: Course, from: number, feature: Feature, ben
     if (level) for (const key of keys) key[1] = Math.max(key[1], 0.5);
     const lean = 0.003 + 0.005 * rng.next();
     const side = rng.next() < 0.5 ? -1 : 1;
-    return { climb, keys, chasm: null, tilted: false, side, valley: true, lean, wall: 0.05 + 0.05 * rng.next(), floor: 0, fall: 0, lake: null, peak: row.hills, rough: 0.3, rock: false, level };
+    return { climb, keys, chasm: null, tilted: false, side, valley: true, lean, wall: 0.05 + 0.05 * rng.next(), floor: 0, fall: 0, lake: null, peak: row.hills, rough: 0.3, rock: false, level, ridge };
   }
   const chasm = feature === "cliff" ? cliffChasm(h, rng) : crossing ? placeChasm(h, climb, rng) : null;
   // A diagonal chasm turns so its far rim lies farther from the tee on the inside of the bend, unless it would then cross the hole twice.
@@ -1028,6 +1096,7 @@ function groundPlan(h: Hole, course: Course, from: number, feature: Feature, ben
     rough: 1,
     rock: true,
     level: false,
+    ridge,
   };
   if (!valley && rng.next() < 0.6) {
     // A lake down on the low side, beside the middle of the hole, which only a big miss finds.
@@ -1039,8 +1108,8 @@ function groundPlan(h: Hole, course: Course, from: number, feature: Feature, ben
   return plan;
 }
 
-/** The height of a hole's middle line; `size` scales every climb, `box` is the most a tee box rises when the hole does not fall from the tee, and a fairway's stretches stay gentle. */
-function climbKeys(h: Hole, climb: Climb, size: number, box: number, from: number, rng: Rng): [number, number][] {
+/** The height of a hole's middle line; `size` scales every climb, `box` is the most a tee box rises when the hole does not fall from the tee, and a fairway's stretches stay gentle; `alps` puts a tall hill across the hole short of the green. */
+function climbKeys(h: Hole, climb: Climb, size: number, box: number, from: number, alps: boolean, rng: Rng): [number, number][] {
   const end = h.length;
   const front = end - h.green.ry - FRINGE;
   const keys: [number, number][] = [[0, 0]];
@@ -1067,7 +1136,17 @@ function climbKeys(h: Hole, climb: Climb, size: number, box: number, from: numbe
       to(middle - 7, last()[1]);
       to(middle + 7, last()[1] + (rng.next() < 0.5 ? -1 : 1) * (5 + 4 * rng.next()) * size);
     }
-  } else for (let s = last()[0] + 110; s < front - 40; s += 110) gentle(s);
+  } else for (let s = last()[0] + 110; s < front - (alps ? 100 : 40); s += 110) gentle(s);
+  if (alps) {
+    // A hill as tall as a house, flat on top, that hides the green below it on the far side.
+    const top = 7 + 3 * rng.next();
+    const crest = front - 32 - 8 * rng.next();
+    const base = last()[1];
+    to(crest - 38, base);
+    to(crest - 6, base + top);
+    to(crest + 6, base + top);
+    to(front - 4, base);
+  }
   if (climb === "uphill" || climb === "valley") {
     // A bank of rough below a raised green.
     gentle(front - 34);
@@ -1176,11 +1255,14 @@ function buildRelief(h: Hole, plan: GroundPlan): Relief {
     // The mountainside steepens as it climbs, then eases off toward its peaks.
     const rise = plan.peak * Math.tanh((plan.wall * (past + (past * past) / 160)) / plan.peak);
     const sink = up < 1 ? -plan.floor * (1 - Math.exp(-(past * plan.fall) / plan.floor)) : 0;
+    // The ridge eases in and out over 100 yd along the hole, gently enough to stay fairway on its top.
+    const { ridge } = plan;
+    const hump = ridge ? ridge.h * smoothstep((ridge.len + 100 - Math.abs(f.along - ridge.at)) / 100) * (1 - smoothstep((Math.abs(f.side) - ridge.top) / ridge.fall)) : 0;
     const swell = plan.rough * (0.6 + past * 0.08) * 2 * (noise2(x / 80 + h.shift, y / 80) - 0.5);
     const crags = plan.rough * Math.min(past, 90) * (0.12 * (noise2(x / 30 + 5, y / 30 - h.shift) - 0.5) + 0.05 * (noise2(x / 11, y / 11 + 9) - 0.5));
     base[n] = middle(f.along);
     out[n] = past;
-    z[n] = base[n] + lean + up * rise + (1 - up) * sink + swell + crags;
+    z[n] = base[n] + hump + lean + up * rise + (1 - up) * sink + swell + crags;
   });
   const { chasm } = plan;
   if (chasm) each((n, x, y) => (z[n] -= chasm.depth * chasmCut(chasmShare(chasm, x, y))));
