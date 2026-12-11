@@ -158,9 +158,9 @@ export function drawClipboard(
         fills.push({ x: paper.x + 1, y, w: paper.w - 2, h: 1, color: SHADE });
         text(frame, left - 2, y, ">", INKS.pencil);
       }
-      // A pick's tap area runs down to the next pick, so a finger need not land on one row.
-      const next = page.picks?.[k + 1] ?? from + i + 2;
-      hits.picks.push({ pick: k, box: { x: paper.x, y, w: paper.w, h: Math.max(1, Math.min(next, from + room) - from - i) } });
+      // A pick's tap area takes in a blank line under it, so a finger need not land on one row, but never a line with words.
+      const h = page.lines[from + i + 1]?.length === 0 && i + 1 < room ? 2 : 1;
+      hits.picks.push({ pick: k, box: { x: paper.x, y, w: paper.w, h } });
     }
     for (const piece of ln) text(frame, left + piece.at, y, piece.text.slice(0, Math.max(0, width - piece.at)), INKS[piece.ink]);
   });
