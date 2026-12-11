@@ -76,10 +76,10 @@ function useCrowd<T>(load: () => Promise<T>, key: string): T | null | "error" {
   return state?.key === key ? state.value : null;
 }
 
-/** How everyone did in a month; shown only once enough people have played (`MIN_CROWD`). */
+/** How everyone did in a month; shown once anyone has played. */
 export function MonthCrowdView({ monthKey }: { monthKey: string }) {
   const crowd = useCrowd<MonthCrowd>(() => loadSnugMonthCrowd(monthKey), monthKey);
-  if (crowd === null || crowd === "error" || !crowd.enough) return null;
+  if (crowd === null || crowd === "error" || !crowd.players) return null;
   return (
     <Section title="Everyone this month" note={plural(crowd.players, "player")}>
       <Row>
@@ -99,7 +99,7 @@ export function DayCrowdLine({ dateKey, run, scored }: { dateKey: string; run: R
   const mine = { gaps: run.gaps, hints: hintsUsed(run), timeMs: run.timeMs };
   const crowd = useCrowd<DayCrowd>(() => loadSnugDayCrowd(dateKey, scored ? mine : undefined), `${dateKey}|${scored}|${mine.gaps}|${mine.hints}|${mine.timeMs}`);
   if (crowd === null || crowd === "error") return null;
-  if (!crowd.enough) return null;
+  if (!crowd.players) return null;
   return (
     <div style={{ fontSize: 13, marginTop: 10, lineHeight: 1.45 }}>
       {crowd.beat !== null && (
