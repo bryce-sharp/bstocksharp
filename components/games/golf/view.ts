@@ -56,7 +56,7 @@ export function makeCamera(hole: Hole, ball: Ball, aim: number, club: number, co
   const past = putt ? PUTT_PAST : PAST_HOLE;
   const reach = shotReach(hole, ball, club, aim);
   const focal = focalFor(cols, rows);
-  const cy = rows / 2;
+  const cy = middle(rows);
   const bend = bendOf(hole.relief);
   const d = toward(aim);
   const range = s.back + past + clamp(Math.max(...hole.path.map((p) => (p.x - ball.x) * d.x + (p.y - ball.y) * d.y)), 0, reach);
@@ -104,6 +104,9 @@ export function makeCamera(hole: Hole, ball: Ball, aim: number, club: number, co
   return cameraAt(eye, aim, pitch, { cull: { ball, aim }, range, horizon: rows * s.horizon, relief: hole.relief }, cols, rows);
 }
 
+/** The middle of the screen's middle cell: a point the camera looks straight at never sits on the edge between cells, where rounding would make it flicker. */
+const middle = (cells: number) => Math.floor(cells / 2) + 0.5;
+
 /** A camera at `eye` facing `yaw` and tilted down by `pitch`; `horizon` is the first row that can show ground, and `bend`, when given, replaces the terrain's curve. */
 function cameraAt(eye: Vec3, yaw: number, pitch: number, o: Pick<Camera, "cull" | "range" | "horizon" | "relief"> & { bend?: number }, cols: number, rows: number): Camera {
   const focal = focalFor(cols, rows);
@@ -111,7 +114,7 @@ function cameraAt(eye: Vec3, yaw: number, pitch: number, o: Pick<Camera, "cull" 
   const f: Vec3 = [d.x * Math.cos(pitch), d.y * Math.cos(pitch), -Math.sin(pitch)];
   const r: Vec3 = [d.y, -d.x, 0];
   const u: Vec3 = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
-  return { eye, f, r, u, focal, cx: cols / 2, cy: rows / 2, horizon: o.horizon, yaw, bend: o.bend ?? bendOf(o.relief), range: o.range, cull: o.cull, relief: o.relief, cols, rows };
+  return { eye, f, r, u, focal, cx: middle(cols), cy: middle(rows), horizon: o.horizon, yaw, bend: o.bend ?? bendOf(o.relief), range: o.range, cull: o.cull, relief: o.relief, cols, rows };
 }
 
 /** How long the opening flyover lasts, and when its parts end: circling the green, then flying back up the hole; the drop onto the golfer follows. */
@@ -134,8 +137,37 @@ function alongHole(hole: Hole, a: Point, sa: number, b: Point, sb: number, u: nu
   return { x: p.x + (1 - u) * (a.x - pa.x) + u * (b.x - pb.x), y: p.y + (1 - u) * (a.y - pa.y) + u * (b.y - pb.y) };
 }
 
-/** The flyover at `t` (0 to 1): it circles the green, flies back as its gaze slides down the fairway, then drops onto `play`, leaving out its trees. */
-export function introCamera(hole: Hole, play: Camera, t: number): Camera {
+/** The direction from the pin back toward the approach, where the flyover's circle ends. */
+const approachAngle = (hole: Hole) => heading(hole.pin, pointAlong(hole, hole.length - 60));
+
+const TAU = 2 * Math.PI;
+/** How fast the menu circles the green, in radians a second: one turn in 40 s. */
+const MENU_SPIN = TAU / 40;
+/** The fastest the circle from the menu into the flyover turns on average, in radians a second. */
+const LEAD_SPIN = 1.4;
+
+/** The menu's orbit angle `ms` after it opened: it starts where the flyover's circle starts and keeps turning the same way. */
+export const menuOrbit = (hole: Hole, ms: number) => approachAngle(hole) + ORBIT.swing - (MENU_SPIN * ms) / 1000;
+
+/** The circle from the menu into the flyover: from angle `from`, the arc still to turn to the approach, and how long that takes. */
+export type LeadIn = { arc: number; ms: number };
+export function leadIn(hole: Hole, from: number): LeadIn {
+  const arc = (((from - approachAngle(hole)) % TAU) + TAU) % TAU || TAU;
+  // Long enough to stay under LEAD_SPIN, and short enough that a small arc never overshoots the approach.
+  const ms = Math.min(Math.max(INTRO_GREEN * INTRO_MS, (arc / LEAD_SPIN) * 1000), ((1.5 * arc) / MENU_SPIN) * 1000);
+  return { arc, ms };
+}
+
+/** The orbit angle `ms` into the circle from the menu: it leaves at the menu's speed and slows to a stop at the approach. */
+export function leadOrbit(hole: Hole, lead: LeadIn, ms: number): number {
+  const u = clamp(ms / lead.ms, 0, 1);
+  const start = (MENU_SPIN * lead.ms) / 1000 / lead.arc;
+  const done = start * (u ** 3 - 2 * u ** 2 + u) + 3 * u ** 2 - 2 * u ** 3;
+  return approachAngle(hole) + lead.arc * (1 - done);
+}
+
+/** The flyover at `t` (0 to 1): it circles the green, flies back as its gaze slides down the fairway, then drops onto `play`, leaving out its trees. Given `orbit`, its circle holds at that angle. */
+export function introCamera(hole: Hole, play: Camera, t: number, orbit: number | null = null): Camera {
   const { cols, rows, cull, relief } = play;
   // Far enough that no tree ever crosses the far edge while the camera flies over the hole.
   const range = hole.length + VIEW.back + TOP.back + 2 * PAST_HOLE;
@@ -144,7 +176,7 @@ export function introCamera(hole: Hole, play: Camera, t: number): Camera {
   const pinZ = reliefAt(hole, hole.pin.x, hole.pin.y);
   const ballZ = cull ? reliefAt(hole, cull.ball.x, cull.ball.y) : 0;
   const clear = (eye: Vec3): Vec3 => (relief ? [eye[0], eye[1], Math.max(eye[2], reliefAt(hole, eye[0], eye[1]) + 25)] : eye);
-  const approach = heading(hole.pin, pointAlong(hole, hole.length - 60));
+  const approach = approachAngle(hole);
   const orbitEye = (angle: number): Vec3 => clear([hole.pin.x + Math.sin(angle) * ORBIT.out, hole.pin.y + Math.cos(angle) * ORBIT.out, pinZ + ORBIT.up]);
   const ahead = toward(play.yaw);
   const top: Vec3 = clear([play.eye[0] - ahead.x * TOP.back, play.eye[1] - ahead.y * TOP.back, ballZ + TOP.up]);
@@ -162,7 +194,7 @@ export function introCamera(hole: Hole, play: Camera, t: number): Camera {
     const d = Math.hypot(at.x - eye[0], at.y - eye[1]);
     return cameraAt(eye, heading({ x: eye[0], y: eye[1] }, at), Math.atan2(eye[2] - reliefAt(hole, at.x, at.y) - bend * d * d, d), { cull, range, horizon: 0, relief }, cols, rows);
   };
-  if (t < INTRO_GREEN) return facing(orbitEye(approach + ORBIT.swing * (1 - ease(t / INTRO_GREEN))), hole.pin);
+  if (t < INTRO_GREEN) return facing(orbitEye(orbit ?? approach + ORBIT.swing * (1 - ease(t / INTRO_GREEN))), hole.pin);
   if (t < INTRO_BACK) {
     const v = (t - INTRO_GREEN) / (INTRO_BACK - INTRO_GREEN);
     const u = ease(v);

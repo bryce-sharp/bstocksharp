@@ -51,6 +51,7 @@ import {
 } from "./course";
 import { GOLFERS, type Pose } from "./golfers";
 import { FLOOR, OVER, POWER_RATE, PURE, QUARTERS, RETURN_RATE, SWEET } from "./meter";
+import { monthHole, monthPlan, type Month, type MonthHole } from "./month";
 import { FEATURES, FEATURE_ODDS, featureFits, type Feature } from "./odds";
 import { ACCENT, Choices, INK, LINE, MAP_BG, MUTED, PAGE } from "./ui";
 import {
@@ -91,16 +92,22 @@ import {
   drawYardage,
   fullMapMode,
   introCamera,
+  leadIn,
+  leadOrbit,
   makeCamera,
+  menuOrbit,
   mapFocus,
   markPoints,
   renderMap,
   renderView,
   text,
+  type LeadIn,
   type PlayLook,
   type MapView,
   type View,
 } from "./view";
+import { drawLogo } from "./logo";
+import MainMenu from "./MainMenu";
 
 /** Frames a second; the meter runs faster so the cursor on screen trails the real one by less. */
 const MAX_FPS = 30;
@@ -115,7 +122,8 @@ const DIM: Rgb = [0.45, 0.5, 0.56];
 const GOOD: Rgb = [0.6, 0.92, 0.5];
 const WARN: Rgb = [1, 0.8, 0.35];
 
-type Phase = "intro" | "aim" | "power" | "accuracy" | "flight" | "result" | "holed";
+/** `menu` circles the green behind the main menu until Play; the flyover (`intro`) then carries on from there. */
+type Phase = "menu" | "intro" | "aim" | "power" | "accuracy" | "flight" | "result" | "holed";
 
 /** The day's hole, or practice: the range from one tee, chips from around the green, or putts on it. */
 type Mode = "hole" | "range" | "chip" | "putt";
@@ -153,6 +161,8 @@ type Game = {
   last: Ball | null;
   /** Until when a second U press or tap declares the ball unplayable; the first only asks, so a stray press never costs a stroke. */
   dropUntil: number;
+  /** The circle from the menu into the flyover, when it started from the menu. */
+  lead: LeadIn | null;
 };
 
 function startBall(hole: Hole, mode: Mode): Ball {
@@ -161,13 +171,29 @@ function startBall(hole: Hole, mode: Mode): Ball {
   return { ...p, lie: surfaceAt(hole, p.x, p.y) };
 }
 
-/** A new game; the day's hole opens with the flyover unless `intro` is false. */
-function newGame(hole: Hole, mode: Mode, intro = mode === "hole"): Game {
+/** A new game; the day's hole opens with the flyover unless `intro` is false, or on the menu when `menu` is true. */
+function newGame(hole: Hole, mode: Mode, intro = mode === "hole", menu = false): Game {
   const ball = startBall(hole, mode);
   const club = suggestClub(hole, ball);
   const aim = suggestAim(hole, ball, club);
-  const phase: Phase = intro ? "intro" : "aim";
-  return { hole, mode, ball, strokes: 0, aim, club, phase, phaseAt: 0, power: 0, shot: null, note: "", message: "", history: [], notice: "", noticeUntil: 0, pure: false, last: null, dropUntil: 0 };
+  const phase: Phase = menu ? "menu" : intro ? "intro" : "aim";
+  return { hole, mode, ball, strokes: 0, aim, club, phase, phaseAt: 0, power: 0, shot: null, note: "", message: "", history: [], notice: "", noticeUntil: 0, pure: false, last: null, dropUntil: 0, lead: null };
+}
+
+/** How far the flyover has come, from 0 to 1, and while it still circles in from the menu, the orbit angle. */
+function introAt(g: Game, now: number): { t: number; orbit: number | null } {
+  const ms = now - g.phaseAt;
+  if (!g.lead) return { t: ms / INTRO_MS, orbit: null };
+  if (ms < g.lead.ms) return { t: 0, orbit: leadOrbit(g.hole, g.lead, ms) };
+  return { t: INTRO_GREEN + (ms - g.lead.ms) / INTRO_MS, orbit: null };
+}
+
+/** Leaves the menu for the flyover, carrying on the circle from where the menu's camera is. */
+function playFromMenu(g: Game, now: number) {
+  if (g.phase !== "menu") return;
+  g.lead = leadIn(g.hole, menuOrbit(g.hole, now - g.phaseAt));
+  g.phase = "intro";
+  g.phaseAt = now;
 }
 
 function meterAt(g: Game, now: number): number {
@@ -306,6 +332,7 @@ function dropUnplayable(g: Game, drop: Drop, now: number) {
 
 /** A press of space, a tap or the swing button; `now` is when the press happened, not when the page got to it. */
 function press(g: Game, now: number) {
+  if (g.phase === "menu") return;
   if (g.phase === "intro") {
     g.phase = "aim";
     g.phaseAt = now;
@@ -324,9 +351,11 @@ function press(g: Game, now: number) {
 
 /** Moves the game on by the clock; a power meter left to run out is only a practice swing, with no stroke. */
 function tick(g: Game, now: number) {
-  if (g.phase === "intro") {
+  if (g.phase === "menu") {
     if (!g.phaseAt) g.phaseAt = now;
-    else if (now - g.phaseAt > INTRO_MS) {
+  } else if (g.phase === "intro") {
+    if (!g.phaseAt) g.phaseAt = now;
+    else if (introAt(g, now).t > 1) {
       g.phase = "aim";
       g.phaseAt = now;
     }
@@ -610,9 +639,11 @@ function writeHud(frame: Grid, g: Game, now: number, touch: boolean) {
     banner(frame, Math.floor(rows * 0.45), g.phase === "holed" ? `${g.message.toUpperCase()}   R: PLAY AGAIN` : g.message.toUpperCase(), g.phase === "holed" ? GOOD : HUD);
   }
   if (g.phase === "intro") {
-    const t = (now - g.phaseAt) / INTRO_MS;
-    const title = t < INTRO_GREEN / 2 ? "fairway.exe" : t < INTRO_GREEN ? "THE HOLE OF THE DAY" : `PAR ${g.hole.par}   ${g.hole.length} YARDS`;
-    const under = t < INTRO_GREEN / 2 ? "" : t < INTRO_GREEN ? describeSky(g.hole.sky) : g.hole.style;
+    const { t } = introAt(g, now);
+    // From the menu the name was just on screen, so the circle in shows the day's hole at once.
+    const named = t < INTRO_GREEN / 2 && !g.lead;
+    const title = named ? "fairway.exe" : t < INTRO_GREEN ? "THE HOLE OF THE DAY" : `PAR ${g.hole.par}   ${g.hole.length} YARDS`;
+    const under = named ? "" : t < INTRO_GREEN ? describeSky(g.hole.sky) : g.hole.style;
     banner(frame, Math.floor(rows * 0.18), title, HUD);
     if (under) banner(frame, Math.floor(rows * 0.18) + 2, under, HUD);
   }
@@ -620,6 +651,7 @@ function writeHud(frame: Grid, g: Game, now: number, touch: boolean) {
 
 /** What a screen reader hears, since the canvas is one picture: the hole while aiming, the club, the green's read on a putt, and each shot's result. */
 function spoken(g: Game, read: Read, now: number, touch: boolean): string {
+  if (g.phase === "menu") return `fairway.exe. A new hole every day, a new course every month. Today's hole: par ${g.hole.par}, ${g.hole.length} yards.`;
   if (g.phase === "intro") return `The hole of the day: par ${g.hole.par}, ${g.hole.length} yards, ${g.hole.style.toLowerCase()}, ${describeSky(g.hole.sky).toLowerCase()}.`;
   if (g.phase === "result" || g.phase === "holed") return `${g.message}.`;
   if (g.phase !== "aim") return "";
@@ -691,6 +723,22 @@ function startSeed(): string {
   return new URLSearchParams(window.location.search).get("seed") ?? todayKey();
 }
 
+/** A hole of a monthly course from the URL (`month=YYYY-MM&hole=1` to `9`), or null for the day's hole. */
+function startMonthHole(): { month: Month; hole: MonthHole } | null {
+  const query = new URLSearchParams(window.location.search);
+  const key = query.get("month") ?? "";
+  const n = Number(query.get("hole"));
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(key) || !Number.isInteger(n) || n < 1 || n > 9) return null;
+  const month = monthPlan(key);
+  return { month, hole: month.holes[n - 1]! };
+}
+
+/** The plain page opens on the menu; a link to a seed, a month's hole, a course, a hole type or a practice mode goes straight to it. */
+function startMenu(): boolean {
+  const query = new URLSearchParams(window.location.search);
+  return !["seed", "month", "mode", "terrain", "type"].some((k) => query.has(k));
+}
+
 function startMode(): Mode {
   const mode = new URLSearchParams(window.location.search).get("mode");
   return MODES.find((m) => m.mode === mode)?.mode ?? "hole";
@@ -760,6 +808,11 @@ const labelled = <T extends string>(items: readonly T[]) => items.map((value) =>
 export default function GolfMockup() {
   useFloatingHeader();
   const [seed, setSeed] = React.useState(startSeed);
+  const [monthPick, setMonthPick] = React.useState(startMonthHole);
+  const [menu, setMenu] = React.useState(startMenu);
+  /** Whether the first game opens on the menu; any later game starts with its flyover. */
+  const menuFirst = React.useRef(menu);
+  const thisMonth = React.useMemo(() => monthPlan(todayKey().slice(0, 7)), []);
   const [mode, setMode] = React.useState<Mode>(startMode);
   const [panelOpen, setPanelOpen] = React.useState(false);
   const [fullMap, setFullMap] = React.useState(false);
@@ -773,10 +826,10 @@ export default function GolfMockup() {
   const [slopes, setSlopes] = React.useState<readonly PlayLook[]>(startSlopes);
   const hole = React.useMemo(() => {
     if (mode === "range") return generateRange();
-    const base = generateHole(seed, { course: coursePick ?? undefined, feature: featurePick ?? undefined });
+    const base = monthPick ? monthHole(monthPick.month, monthPick.hole) : generateHole(seed, { course: coursePick ?? undefined, feature: featurePick ?? undefined });
     const lit = Object.keys(skyPick).length ? withSky(base, { ...base.sky, ...skyPick }) : base;
     return green ? withGreen(lit, green === "flat" ? null : green) : lit;
-  }, [mode, seed, skyPick, coursePick, featurePick, green]);
+  }, [mode, seed, monthPick, skyPick, coursePick, featurePick, green]);
   const game = React.useRef<Game | null>(null);
   const live = React.useRef({ fullMap, slopes });
   const wrapRef = React.useRef<HTMLDivElement>(null);
@@ -841,12 +894,13 @@ export default function GolfMockup() {
     const g = game.current;
     const sameGround = g && g.hole.course.terrain === hole.course.terrain && g.hole.course.strength === hole.course.strength && g.hole.feature === hole.feature;
     if (g && sameGround && g.mode === mode && g.hole.seed === hole.seed) g.hole = hole;
-    else game.current = newGame(hole, mode);
+    else game.current = newGame(hole, mode, mode === "hole", menuFirst.current);
+    menuFirst.current = false;
   }, [hole, mode]);
 
   React.useEffect(() => {
     const query = new URLSearchParams({
-      ...(seed !== todayKey() && { seed }),
+      ...(monthPick ? { month: monthPick.month.key, hole: String(monthPick.hole.n) } : seed !== todayKey() && { seed }),
       ...(mode !== "hole" && { mode }),
       ...skyPick,
       ...(green && { green }),
@@ -855,7 +909,7 @@ export default function GolfMockup() {
       ...(featurePick && { type: featurePick }),
     }).toString();
     window.history.replaceState(null, "", query ? `?${query}` : window.location.pathname);
-  }, [seed, mode, skyPick, green, slopes, coursePick, featurePick]);
+  }, [seed, monthPick, mode, skyPick, green, slopes, coursePick, featurePick]);
 
   React.useEffect(() => {
     const wrap = wrapRef.current;
@@ -900,7 +954,7 @@ export default function GolfMockup() {
       const before = g.phase;
       tick(g, now);
       // The map's tap area and the slopes button stay hidden until the first frame, and out of the opening flyover.
-      if (toolsRef.current) toolsRef.current.style.visibility = g.phase === "intro" ? "hidden" : "visible";
+      if (toolsRef.current) toolsRef.current.style.visibility = g.phase === "intro" || g.phase === "menu" ? "hidden" : "visible";
       if (dropRef.current) dropRef.current.style.display = canDrop(g) && !live.current.fullMap ? "" : "none";
       if (picks.current) {
         hear(g, before, now, picks.current, ears.current);
@@ -932,11 +986,13 @@ export default function GolfMockup() {
       const view = built.view;
       const flying = g.phase === "flight" || g.phase === "result" || g.phase === "holed";
       const upTo = g.phase === "flight" ? shotIndex(g, now) : (g.shot?.samples.length ?? 1) - 1;
-      if (g.phase === "intro") {
-        const cam = introCamera(g.hole, view.cam, (now - g.phaseAt) / INTRO_MS);
+      if (g.phase === "menu" || g.phase === "intro") {
+        const at = introAt(g, now);
+        const cam = g.phase === "menu" ? introCamera(g.hole, view.cam, 0, menuOrbit(g.hole, now - g.phaseAt)) : introCamera(g.hole, view.cam, at.t, at.orbit);
         composeView(renderView(g.hole, cam, 1), frame, now / 1000);
         drawFlag(frame, cam, g.hole, now / 1000);
-        writeHud(frame, g, now, touch);
+        if (g.phase === "menu") drawLogo(frame, Math.max(1, Math.floor(rows * 0.08)), "A NEW HOLE EVERY DAY. A NEW COURSE EVERY MONTH.", GOOD, HUD);
+        else writeHud(frame, g, now, touch);
         draw(ctx, screen, frame, [], buckets);
         return;
       }
@@ -1021,7 +1077,25 @@ export default function GolfMockup() {
     g.noticeUntil = performance.now() + NOTICE_MS;
     sound("ui", "click");
   }, [slopes, sound]);
-  const newHole = React.useCallback(() => setSeed(Math.random().toString(36).slice(2, 8)), []);
+  const newHole = React.useCallback(() => {
+    setMenu(false);
+    setMonthPick(null);
+    setSeed(Math.random().toString(36).slice(2, 8));
+  }, []);
+  const goToday = React.useCallback(() => {
+    setMenu(false);
+    setMonthPick(null);
+    setSeed(todayKey());
+  }, []);
+  const playToday = React.useCallback(() => {
+    if (game.current) playFromMenu(game.current, performance.now());
+    setMenu(false);
+  }, []);
+  // Until the monthly clipboard is built, Play Monthly opens the month's first hole.
+  const playMonthly = React.useCallback(() => {
+    setMenu(false);
+    setMonthPick({ month: thisMonth, hole: thisMonth.holes[0]! });
+  }, [thisMonth]);
   const restart = React.useCallback(() => {
     game.current = newGame(hole, mode, false);
   }, [hole, mode]);
@@ -1080,7 +1154,7 @@ export default function GolfMockup() {
       g: stepSlopes,
       v: () => setSoundOn((v) => !v),
       n: newHole,
-      t: () => setSeed(todayKey()),
+      t: goToday,
       r: restart,
       h: () => setPanelOpen((v) => !v),
       i: replayIntro,
@@ -1099,7 +1173,7 @@ export default function GolfMockup() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [aimBy, clubBy, dropNow, newHole, restart, replayIntro, stepSlopes, swingNow, toggleMap]);
+  }, [aimBy, clubBy, dropNow, goToday, newHole, restart, replayIntro, stepSlopes, swingNow, toggleMap]);
 
   const repeat = React.useRef<number | null>(null);
   const hold = (act: (held: boolean) => void) => ({
@@ -1128,6 +1202,7 @@ export default function GolfMockup() {
           style={{ display: "block", width: "100%", height: "100%", touchAction: "none" }}
         />
         <Box ref={statusRef} aria-live="polite" sx={visuallyHidden} />
+        {menu ? <MainMenu today={hole} month={thisMonth} onToday={playToday} onMonthly={playMonthly} /> : null}
         {mapAt ? (
           <Box ref={toolsRef} sx={{ position: "absolute", inset: 0, pointerEvents: "none", visibility: "hidden" }}>
             <ButtonBase
@@ -1325,7 +1400,7 @@ export default function GolfMockup() {
                 <Button size="small" variant="outlined" onClick={newHole} sx={{ color: ACCENT, borderColor: LINE }}>
                   New hole
                 </Button>
-                <Button size="small" variant="outlined" onClick={() => setSeed(todayKey())} sx={{ color: ACCENT, borderColor: LINE }}>
+                <Button size="small" variant="outlined" onClick={goToday} sx={{ color: ACCENT, borderColor: LINE }}>
                   Today
                 </Button>
                 <Button size="small" variant="outlined" onClick={replayIntro} sx={{ color: ACCENT, borderColor: LINE }}>
@@ -1340,7 +1415,8 @@ export default function GolfMockup() {
           </Paper>
         ) : null}
       </Box>
-      <Stack direction="row" spacing={1} sx={{ p: 1, justifyContent: "center", borderTop: "1px solid #1a2030" }}>
+      {/* Hidden rather than removed on the menu, so the play area keeps its size and the flyover never jumps. */}
+      <Stack direction="row" spacing={1} sx={{ p: 1, justifyContent: "center", borderTop: "1px solid #1a2030", visibility: menu ? "hidden" : "visible" }}>
         <Button aria-label="Aim left" {...keepFocus} {...hold((held) => aimBy(-1, false, performance.now(), held))} {...onKeys((e) => aimBy(-1, false, e.timeStamp, e.repeat))} sx={controlSx}>
           <ChevronLeftIcon />
         </Button>
