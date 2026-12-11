@@ -656,8 +656,9 @@ function shapeFeature(h: Hole, feature: Feature, bend: -1 | 0 | 1, rng: Rng): st
     case "none":
     case "chasm":
     case "loneTree":
-    case "hogsBack":
       return "";
+    case "hogsBack":
+      return "HOG'S BACK";
     case "alps":
       return "ALPS";
     case "creek": {
@@ -806,11 +807,18 @@ function shapeFeature(h: Hole, feature: Feature, bend: -1 | 0 | 1, rng: Rng): st
       const at = sharpestTurn(h, 120, Math.min(300, length - 80));
       const rx = 24 + rng.next() * 8;
       const ry = 50 + rng.next() * 20;
-      // It moves out from the fairway's edge until the middle line stays dry, so the way round never crosses water.
-      const place = (out: number): Blob => ({ ...aside(h, at, side * out), rx, ry, wobble: 0.25 });
-      let out = half + 2 + rx * 0.9;
-      while (out < half + 60 && h.path.some((p) => inBlob(place(out), p.x, p.y, half * 0.4))) out += 3;
-      const pond = place(out);
+      // It moves out from the fairway's edge, and shortens if it must, until the middle line stays dry, so the way round never crosses water.
+      const wet = (b: Blob) => h.path.some((p) => inBlob(b, p.x, p.y, half * 0.4));
+      const place = (): Blob | null => {
+        for (let long = ry; long >= 20; long -= 10)
+          for (let out = half + 2 + rx * 0.9; out < half + 70; out += 3) {
+            const b = { ...aside(h, at, side * out), rx, ry: long, wobble: 0.25 };
+            if (!wet(b)) return b;
+          }
+        return null;
+      };
+      const pond = place();
+      if (!pond) return "";
       h.ponds.push(pond);
       h.bunkers = h.bunkers.filter((b) => !inBlob(pond, b.x, b.y, Math.max(b.rx, b.ry)));
       return "CAPE";
@@ -1052,7 +1060,7 @@ type GroundPlan = {
   rock: boolean;
   /** True when lakes or the sea lie level at height zero, with the land never below them. */
   level: boolean;
-  /** A hog's back: the middle of the hole rises `h` yards over `top` yards each side of its line and falls away over `fall` yards past that, for `len` yards each side of `at` along the hole. */
+  /** A hog's back: for `len` yards each side of `at` along the hole, the ground past `top` yards from the middle line falls `h` yards over `fall` yards. */
   ridge: { at: number; len: number; top: number; fall: number; h: number } | null;
 };
 
@@ -1063,14 +1071,13 @@ function groundPlan(h: Hole, course: Course, from: number, feature: Feature, ben
   const crossing = mountains && FEATURE_ODDS[feature].chasm === true;
   const weights = climbWeights(course, feature);
   const climb = byWeight(CLIMBS, (c) => weights[c] ?? 0, rng.next());
-  const keys = climbKeys(h, climb, climbSize(course), row.box, from, feature === "alps", rng);
+  const level = course.terrain === "lakes" || course.terrain === "coastal";
+  // Where lakes or the sea lie level, the hole never dips below them.
+  const keys = climbKeys(h, climb, climbSize(course), row.box, from, feature === "alps", level ? 0.5 : -Infinity, rng);
   const ridge =
     feature === "hogsBack" ? { at: clamp(205 + 30 * rng.next(), 170, h.length - 140), len: 25 + 15 * rng.next(), top: 8 + 3 * rng.next(), fall: 14 + 4 * rng.next(), h: 4.5 + 1.5 * rng.next() } : null;
   if (!mountains) {
     // Low rises on both sides of the hole, and a fairway that leans a little.
-    const level = course.terrain === "lakes" || course.terrain === "coastal";
-    // Where lakes or the sea lie level, the hole never dips below them.
-    if (level) for (const key of keys) key[1] = Math.max(key[1], 0.5);
     const lean = 0.003 + 0.005 * rng.next();
     const side = rng.next() < 0.5 ? -1 : 1;
     return { climb, keys, chasm: null, tilted: false, side, valley: true, lean, wall: 0.05 + 0.05 * rng.next(), floor: 0, fall: 0, lake: null, peak: row.hills, rough: 0.3, rock: false, level, ridge };
@@ -1108,8 +1115,8 @@ function groundPlan(h: Hole, course: Course, from: number, feature: Feature, ben
   return plan;
 }
 
-/** The height of a hole's middle line; `size` scales every climb, `box` is the most a tee box rises when the hole does not fall from the tee, and a fairway's stretches stay gentle; `alps` puts a tall hill across the hole short of the green. */
-function climbKeys(h: Hole, climb: Climb, size: number, box: number, from: number, alps: boolean, rng: Rng): [number, number][] {
+/** The height of a hole's middle line, never below `floor`; `size` scales every climb, `box` is the most a tee box rises when the hole does not fall from the tee, and a fairway's stretches stay gentle; `alps` puts a tall hill across the hole short of the green. */
+function climbKeys(h: Hole, climb: Climb, size: number, box: number, from: number, alps: boolean, floor: number, rng: Rng): [number, number][] {
   const end = h.length;
   const front = end - h.green.ry - FRINGE;
   const keys: [number, number][] = [[0, 0]];
@@ -1141,7 +1148,7 @@ function climbKeys(h: Hole, climb: Climb, size: number, box: number, from: numbe
     // A hill as tall as a house, flat on top, that hides the green below it on the far side.
     const top = 7 + 3 * rng.next();
     const crest = front - 32 - 8 * rng.next();
-    const base = last()[1];
+    const base = Math.max(last()[1], floor);
     to(crest - 38, base);
     to(crest - 6, base + top);
     to(crest + 6, base + top);
@@ -1153,6 +1160,7 @@ function climbKeys(h: Hole, climb: Climb, size: number, box: number, from: numbe
     to(front - 8, last()[1] + (6 + 6 * rng.next()) * size);
   }
   to(end, last()[1]);
+  for (const key of keys) key[1] = Math.max(key[1], floor);
   return keys;
 }
 
@@ -1255,9 +1263,9 @@ function buildRelief(h: Hole, plan: GroundPlan): Relief {
     // The mountainside steepens as it climbs, then eases off toward its peaks.
     const rise = plan.peak * Math.tanh((plan.wall * (past + (past * past) / 160)) / plan.peak);
     const sink = up < 1 ? -plan.floor * (1 - Math.exp(-(past * plan.fall) / plan.floor)) : 0;
-    // The ridge eases in and out over 100 yd along the hole, gently enough to stay fairway on its top.
+    // A hog's back lowers the ground beside the hole, easing in and out over 100 yd, so the fairway along its top stays level.
     const { ridge } = plan;
-    const hump = ridge ? ridge.h * smoothstep((ridge.len + 100 - Math.abs(f.along - ridge.at)) / 100) * (1 - smoothstep((Math.abs(f.side) - ridge.top) / ridge.fall)) : 0;
+    const hump = ridge ? -ridge.h * smoothstep((ridge.len + 100 - Math.abs(f.along - ridge.at)) / 100) * smoothstep((Math.abs(f.side) - ridge.top) / ridge.fall) : 0;
     const swell = plan.rough * (0.6 + past * 0.08) * 2 * (noise2(x / 80 + h.shift, y / 80) - 0.5);
     const crags = plan.rough * Math.min(past, 90) * (0.12 * (noise2(x / 30 + 5, y / 30 - h.shift) - 0.5) + 0.05 * (noise2(x / 11, y / 11 + 9) - 0.5));
     base[n] = middle(f.along);

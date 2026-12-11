@@ -81,15 +81,17 @@ function greenShare(s: GreenShape): number {
   return sum(DAYS.map((d) => d.share * sum(PARS.map((p) => parShare(p) * sum(FEATURES.map((f) => featureShares(p, d.course)[f] * drawn(f)))))));
 }
 
-/** Each climb's share of a course's holes over every par and hole type, in words, such as "Rolling 55%, Downhill 27%". */
-function climbWords(course: Course): string {
+/** Each climb's share of a row's holes over every par, hole type and strength (each equally likely), in words, such as "Rolling 55%, Downhill 27%". */
+function climbWords(courses: readonly Course[]): string {
   const share = (c: Climb) =>
     sum(
-      PARS.flatMap((p) =>
-        FEATURES.map((f) => {
-          const w = climbWeights(course, f);
-          return parShare(p) * featureShares(p, course)[f] * ((w[c] ?? 0) / sum(CLIMBS.map((k) => w[k] ?? 0)));
-        }),
+      courses.flatMap((course) =>
+        PARS.flatMap((p) =>
+          FEATURES.map((f) => {
+            const w = climbWeights(course, f);
+            return (parShare(p) * featureShares(p, course)[f] * ((w[c] ?? 0) / sum(CLIMBS.map((k) => w[k] ?? 0)))) / courses.length;
+          }),
+        ),
       ),
     );
   return CLIMBS.map((c) => ({ c, x: share(c) }))
@@ -98,11 +100,17 @@ function climbWords(course: Course): string {
     .join(", ");
 }
 
-/** The ground's rows: each lowland course, whose ground does not change with its fairway, then the mountains at each hills setting. */
-const GROUND_ROWS: { name: string; course: Course }[] = [
-  ...TERRAINS.filter((t) => t !== "mountains").map((t) => ({ name: TERRAIN_NAMES[t].name, course: { terrain: t, strength: 0 } })),
-  ...strengthChoices("mountains").map((c) => ({ name: `Mountains, ${c.label}`, course: { terrain: "mountains" as const, strength: Number(c.value) } })),
+/** The ground's rows: each lowland course over the fairway settings a day draws, then the mountains at each hills setting. */
+const GROUND_ROWS: { name: string; courses: Course[] }[] = [
+  ...COURSE_ODDS.filter((c) => c.terrain !== "mountains").map((c) => ({ name: TERRAIN_NAMES[c.terrain].name, courses: c.strengths.map((strength) => ({ terrain: c.terrain, strength })) })),
+  ...strengthChoices("mountains").map((c) => ({ name: `Mountains, ${c.label}`, courses: [{ terrain: "mountains" as const, strength: Number(c.value) }] })),
 ];
+
+/** What the hole types that always have their own green get, in words. */
+const OWN_GREENS = FEATURES.flatMap((f) => {
+  const own = FEATURE_ODDS[f].green;
+  return own ? [`${FEATURE_ODDS[f].name} holes always have a ${GREEN_NAMES[own].name} green`] : [];
+}).join(", and ");
 
 /** Where a feature can come up, in words. */
 function whereWords(f: Feature): string {
@@ -293,13 +301,14 @@ export default function HoleLab() {
               </TableRow>
             </TableHead>
             <TableBody>
-              {GROUND_ROWS.map(({ name, course }) => {
+              {GROUND_ROWS.map(({ name, courses }) => {
+                const course = courses[0];
                 const size = climbSize(course);
                 const { box, hills } = GROUND_ODDS[course.terrain];
                 return (
                   <TableRow key={name}>
                     <TableCell sx={cellSx}>{name}</TableCell>
-                    <TableCell sx={cellSx}>{climbWords(course)}</TableCell>
+                    <TableCell sx={cellSx}>{climbWords(courses)}</TableCell>
                     <TableCell sx={cellSx} align="right">
                       {size.toFixed(2)}
                     </TableCell>
@@ -319,7 +328,7 @@ export default function HoleLab() {
           </Table>
         </Section>
 
-        <Section title="Green" about="How often each green shape comes up over every day. Every green has slopes to read, and a Redan or an Alps hole always has its own.">
+        <Section title="Green" about={`How often each green shape comes up over every day. Every green has slopes to read. ${OWN_GREENS}.`}>
           <Table size="small">
             <TableHead>
               <TableRow>

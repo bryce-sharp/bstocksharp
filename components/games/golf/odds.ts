@@ -121,7 +121,7 @@ export const FEATURE_ODDS: Record<Feature, FeatureRow> = {
     climb: "rolling",
     green: "bowl",
   },
-  hogsBack: { name: "Hog's back", about: "Where the drive lands, the fairway runs along a ridge that falls away on both sides.", pars: { 4: 7, 5: 6 }, not: ["lakes"], wholeFairway: true, noTerraces: true },
+  hogsBack: { name: "Hog's back", about: "Where the drive lands, the fairway runs along a ridge that falls away on both sides.", pars: { 4: 7, 5: 6 }, not: ["lakes", "coastal"], wholeFairway: true, noTerraces: true },
   drivable: {
     name: "Drivable par 4",
     about: "A short par 4 with a small, guarded green: go for it with the driver, or lay up to the wide fairway.",
