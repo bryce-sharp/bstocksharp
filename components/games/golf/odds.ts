@@ -110,6 +110,9 @@ export function featureWeight(f: Feature, par: Par, course: Course): number {
   return row.chasm && course.terrain === "mountains" ? weight * course.strength * 2 : weight;
 }
 
+/** The shapes a hole of this par and feature draws from: only the bent ones when the feature needs a bend. */
+export const shapesFor = (par: Par, f: Feature) => SHAPES.filter((s) => SHAPE_ODDS[s].par === par && (!FEATURE_ODDS[f].bent || SHAPE_ODDS[s].bent));
+
 /** Picks one of `items` by weight from a roll between 0 and 1. */
 export function byWeight<T>(items: readonly T[], weight: (item: T) => number, roll: number): T {
   const total = items.reduce((sum, item) => sum + weight(item), 0);
@@ -152,6 +155,16 @@ export const GROUND_ODDS: Record<Terrain, GroundRow> = {
   mountains: { climbs: { downhill: 1, uphill: 1, valley: 1, terraced: 1 }, size: 0.8, box: 0, hills: 70 },
 };
 export const GENTLE_HILLS: Partial<Record<Climb, number>> = { rolling: 2, downhill: 1 };
+
+/** The climbs a hole draws from, as weights: a chasm in the mountains rules out terraces. */
+export function climbWeights(course: Course, f: Feature): Partial<Record<Climb, number>> {
+  const mountains = course.terrain === "mountains";
+  const weights = mountains && course.strength === 0 ? GENTLE_HILLS : GROUND_ODDS[course.terrain].climbs;
+  return mountains && FEATURE_ODDS[f].chasm ? { ...weights, terraced: 0 } : weights;
+}
+
+/** How big a course's climbs are; in the mountains they grow with the course's strength. */
+export const climbSize = (course: Course) => GROUND_ODDS[course.terrain].size + (course.terrain === "mountains" ? 0.5 * course.strength : 0);
 
 /** How often each green shape comes up, as weights; every green has slopes to read. */
 export const GREEN_ODDS: Record<GreenShape, number> = { tilted: 30, double: 20, tiers: 15, ridge: 12, bowl: 12, crown: 11 };

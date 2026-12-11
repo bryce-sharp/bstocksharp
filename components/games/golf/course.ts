@@ -8,16 +8,17 @@ import {
   COURSE_ODDS,
   FEATURES,
   FEATURE_ODDS,
-  GENTLE_HILLS,
   GREEN_ODDS,
   GROUND_ODDS,
   PARS,
   PAR_ODDS,
-  SHAPES,
   SHAPE_ODDS,
   byWeight,
+  climbSize,
+  climbWeights,
   featureFits,
   featureWeight,
+  shapesFor,
   type Climb,
   type Feature,
   type Par,
@@ -500,12 +501,7 @@ function pickPlan(seed: string, course: Course, asked?: Feature): { par: Par; fe
   const pars = forced ? PARS.filter((p) => FEATURE_ODDS[forced].pars[p]) : PARS;
   const par = byWeight(pars, (p) => PAR_ODDS[p], parRoll);
   const feature = forced ?? byWeight(FEATURES, (f) => featureWeight(f, par, course), featureRoll);
-  const bent = FEATURE_ODDS[feature].bent;
-  const shape = byWeight(
-    SHAPES.filter((s) => SHAPE_ODDS[s].par === par && (!bent || SHAPE_ODDS[s].bent)),
-    (s) => SHAPE_ODDS[s].weight,
-    shapeRoll,
-  );
+  const shape = byWeight(shapesFor(par, feature), (s) => SHAPE_ODDS[s].weight, shapeRoll);
   return { par, feature, shape };
 }
 
@@ -998,11 +994,10 @@ type GroundPlan = {
 function groundPlan(h: Hole, course: Course, from: number, feature: Feature, bend: -1 | 0 | 1, rng: Rng): GroundPlan {
   const mountains = course.terrain === "mountains";
   const row = GROUND_ODDS[course.terrain];
-  const crossing = mountains && (feature === "chasm" || feature === "cliff" || feature === "diagonal");
-  const weights = mountains && course.strength === 0 ? GENTLE_HILLS : row.climbs;
-  const climbs = CLIMBS.filter((c) => !(crossing && c === "terraced"));
-  const climb = byWeight(climbs, (c) => weights[c] ?? 0, rng.next());
-  const keys = climbKeys(h, climb, mountains ? row.size + 0.5 * course.strength : row.size, row.box, from, rng);
+  const crossing = mountains && FEATURE_ODDS[feature].chasm === true;
+  const weights = climbWeights(course, feature);
+  const climb = byWeight(CLIMBS, (c) => weights[c] ?? 0, rng.next());
+  const keys = climbKeys(h, climb, climbSize(course), row.box, from, rng);
   if (!mountains) {
     // Low rises on both sides of the hole, and a fairway that leans a little.
     const level = course.terrain === "lakes" || course.terrain === "coastal";
@@ -1194,30 +1189,46 @@ function buildRelief(h: Hole, plan: GroundPlan): Relief {
     const [j0, j1] = [Math.max(0, Math.floor((b.y - reach - y0) / RELIEF_STEP)), Math.min(rows - 1, Math.ceil((b.y + reach - y0) / RELIEF_STEP))];
     for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) fn(j * cols + i, x0 + i * RELIEF_STEP, y0 + j * RELIEF_STEP);
   };
-  // Water lies level, a little below the ground at its middle, with its banks eased to it.
+  // Heights held level under water and one grid step past its edge, so water stays level between grid points too; NaN elsewhere.
+  const still = new Float32Array(cols * rows).fill(Number.NaN);
+  /** Grid points that are water themselves, which the tee and the green never lift. */
+  const wet = new Uint8Array(cols * rows);
+  const isWater = (x: number, y: number) => groundAt(h, x, y).surface === Surface.Water && !h.streams.some((s) => inStream(s, x, y));
+  // A pond lies level, a little below the ground at its middle, with its banks eased up from it.
   for (const p of h.ponds) {
     const level = reliefHeight(relief, p.x, p.y) - 0.5;
-    near(p, Math.max(p.rx, p.ry) * 1.4 + 12, (n, x, y) => (z[n] = level + (z[n] - level) * smoothstep(blobGap(p, x, y) / 10)));
+    near(p, Math.max(p.rx, p.ry) * 1.4 + 12, (n, x, y) => {
+      // Grown by two grid steps, since `blobGap` is rough near the ends of a long, thin pond.
+      if (inBlob(p, x, y, RELIEF_STEP * 2)) {
+        still[n] = z[n] = level;
+        if (inBlob(p, x, y) && isWater(x, y)) wet[n] = 1;
+      }
+      else if (Number.isNaN(still[n])) z[n] = level + (z[n] - level) * smoothstep(Math.max(0, blobGap(p, x, y) - RELIEF_STEP * 2) / 10);
+    });
   }
   // Lakes and the sea lie level at zero, and the land eases down to them at their banks; streams run with the ground.
-  const water = new Uint8Array(plan.level ? cols * rows : 0);
   if (plan.level) {
-    each((n, x, y) => (water[n] = groundAt(h, x, y).surface === Surface.Water && !h.streams.some((s) => inStream(s, x, y)) ? 1 : 0));
-    const reach = Math.ceil(BANK / RELIEF_STEP);
+    each((n, x, y) => (wet[n] = isWater(x, y) ? 1 : 0));
+    const reach = Math.ceil(BANK / RELIEF_STEP) + 2;
     each((n) => {
-      if (water[n]) return void (z[n] = 0);
       const [i0, j0] = [n % cols, Math.floor(n / cols)];
       let gap = Infinity;
       for (let j = Math.max(0, j0 - reach); j <= Math.min(rows - 1, j0 + reach); j++) {
-        for (let i = Math.max(0, i0 - reach); i <= Math.min(cols - 1, i0 + reach); i++) if (water[j * cols + i]) gap = Math.min(gap, Math.hypot(i - i0, j - j0));
+        for (let i = Math.max(0, i0 - reach); i <= Math.min(cols - 1, i0 + reach); i++) if (wet[j * cols + i]) gap = Math.min(gap, Math.hypot(i - i0, j - j0));
       }
-      z[n] = Math.max(z[n], 0.3) * smoothstep((gap * RELIEF_STEP) / BANK);
+      // Grid points next to the water, diagonals too, stay at its level.
+      const yards = (gap - 1.5) * RELIEF_STEP;
+      if (yards <= 0) still[n] = z[n] = 0;
+      else z[n] = Math.max(z[n], 0.3) * smoothstep(yards / BANK);
     });
   }
+  const free = (n: number) => Number.isNaN(still[n]);
   // The tee and the green sit on level ground at the height of the hole's middle there.
   const teeZ = middle(0);
+  // The tee and the green themselves stay level even beside water; only their banks give way to it.
   near(h.tee, 25, (n, x, y) => {
-    if (!water[n]) z[n] = teeZ + (z[n] - teeZ) * smoothstep((Math.hypot(x - h.tee.x, y - h.tee.y) - 9) / 12);
+    const t = (Math.hypot(x - h.tee.x, y - h.tee.y) - 9) / 12;
+    if ((t <= 0 && !wet[n]) || free(n)) z[n] = teeZ + (z[n] - teeZ) * smoothstep(t);
   });
   const g = h.green;
   const greenZ = middle(h.length);
@@ -1227,7 +1238,7 @@ function buildRelief(h: Hole, plan: GroundPlan): Relief {
   near(g, Math.max(g.rx, g.ry) + grow + 30, (n, x, y) => {
     const [dx, dy] = [x - g.x, y - g.y];
     const q = Math.hypot((dx * gc - dy * gs) / (g.rx + grow), (dx * gs + dy * gc) / (g.ry + grow));
-    if (!water[n]) z[n] = greenZ + (z[n] - greenZ) * smoothstep((q - 1.05) / ease);
+    if ((q <= 1.05 && !wet[n]) || free(n)) z[n] = greenZ + (z[n] - greenZ) * smoothstep((q - 1.05) / ease);
   });
   // Bare rock on cliffs, and above the trees.
   const { rock } = relief;

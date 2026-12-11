@@ -21,18 +21,21 @@ import {
   COURSE_ODDS,
   FEATURES,
   FEATURE_ODDS,
-  GENTLE_HILLS,
   GREEN_ODDS,
   GROUND_ODDS,
   PARS,
   PAR_ODDS,
   SHAPES,
   SHAPE_ODDS,
+  climbSize,
+  climbWeights,
   featureFits,
   featureShares,
+  shapesFor,
   type Climb,
   type Feature,
   type Par,
+  type ShapeId,
 } from "./odds";
 import { ACCENT, Choices, INK, LINE, MAP_BG, MUTED, PAGE } from "./ui";
 import { composeMap, mapFocus, renderMap } from "./view";
@@ -53,31 +56,45 @@ const pct = (x: number) => (x <= 0 ? "-" : x >= 0.1 ? `${Math.round(x * 100)}%` 
 /** A feature's share of all the holes on a course, over every par. */
 const onCourse = (f: Feature, course: Course) => sum(PARS.map((p) => parShare(p) * featureShares(p, course)[f]));
 
+/** Every course and strength a day can have, with its share of days. */
+const DAYS = COURSE_ODDS.flatMap((c) => c.strengths.map((strength) => ({ course: { terrain: c.terrain, strength }, share: c.weight / COURSE_TOTAL / c.strengths.length })));
+
 /** A feature's share of every day's hole, over every course, strength and par. */
-const ANY_DAY = Object.fromEntries(
-  FEATURES.map((f) => [
-    f,
-    sum(COURSE_ODDS.flatMap((c) => c.strengths.map((strength) => (c.weight / COURSE_TOTAL / c.strengths.length) * onCourse(f, { terrain: c.terrain, strength })))),
-  ]),
-) as Record<Feature, number>;
+const ANY_DAY = Object.fromEntries(FEATURES.map((f) => [f, sum(DAYS.map((d) => d.share * onCourse(f, d.course)))])) as Record<Feature, number>;
+
+/** A shape's share of its par's holes over every day, since a hole type that needs a bend draws only bent shapes. */
+function shapeOfPar(s: ShapeId): number {
+  const { par, weight } = SHAPE_ODDS[s];
+  const drawn = (f: Feature) => {
+    const from = shapesFor(par, f);
+    return from.includes(s) ? weight / sum(from.map((t) => SHAPE_ODDS[t].weight)) : 0;
+  };
+  return sum(DAYS.map((d) => d.share * sum(FEATURES.map((f) => featureShares(par, d.course)[f] * drawn(f)))));
+}
 
 const GREEN_TOTAL = sum(GREEN_SHAPES.map((s) => GREEN_ODDS[s]));
 
-/** Each climb's share of a row's weights, in words, such as "Rolling 55%, Downhill 27%". */
-function climbWords(weights: Partial<Record<Climb, number>>): string {
-  const total = sum(CLIMBS.map((c) => weights[c] ?? 0));
-  return CLIMBS.filter((c) => weights[c])
-    .map((c) => `${CLIMB_NAMES[c]} ${pct((weights[c] ?? 0) / total)}`)
+/** Each climb's share of a course's holes over every par and hole type, in words, such as "Rolling 55%, Downhill 27%". */
+function climbWords(course: Course): string {
+  const share = (c: Climb) =>
+    sum(
+      PARS.flatMap((p) =>
+        FEATURES.map((f) => {
+          const w = climbWeights(course, f);
+          return parShare(p) * featureShares(p, course)[f] * ((w[c] ?? 0) / sum(CLIMBS.map((k) => w[k] ?? 0)));
+        }),
+      ),
+    );
+  return CLIMBS.map((c) => ({ c, x: share(c) }))
+    .filter(({ x }) => x > 0)
+    .map(({ c, x }) => `${CLIMB_NAMES[c]} ${pct(x)}`)
     .join(", ");
 }
 
-/** The ground's rows: each lowland course, then the mountains on Gentle hills and on Big climbs or Chasms. */
-const MOUNTAINS = GROUND_ODDS.mountains;
-const GROUND_ROWS = [
-  ...TERRAINS.filter((t) => t !== "mountains").map((t) => ({ ...GROUND_ODDS[t], name: TERRAIN_NAMES[t].name })),
-  { ...MOUNTAINS, name: "Mountains, Gentle hills", climbs: GENTLE_HILLS },
-  { ...MOUNTAINS, name: "Mountains, Big climbs", size: MOUNTAINS.size + 0.25 },
-  { ...MOUNTAINS, name: "Mountains, Chasms", size: MOUNTAINS.size + 0.5 },
+/** The ground's rows: each lowland course, whose ground does not change with its fairway, then the mountains at each hills setting. */
+const GROUND_ROWS: { name: string; course: Course }[] = [
+  ...TERRAINS.filter((t) => t !== "mountains").map((t) => ({ name: TERRAIN_NAMES[t].name, course: { terrain: t, strength: 0 } })),
+  ...strengthChoices("mountains").map((c) => ({ name: `Mountains, ${c.label}`, course: { terrain: "mountains" as const, strength: Number(c.value) } })),
 ];
 
 /** Where a feature can come up, in words. */
@@ -219,8 +236,8 @@ export default function HoleLab() {
             </TableHead>
             <TableBody>
               {SHAPES.map((s) => {
-                const { par, name, weight, bent } = SHAPE_ODDS[s];
-                const ofPar = weight / sum(SHAPES.filter((t) => SHAPE_ODDS[t].par === par).map((t) => SHAPE_ODDS[t].weight));
+                const { par, name, bent } = SHAPE_ODDS[s];
+                const ofPar = shapeOfPar(s);
                 return (
                   <TableRow key={s}>
                     <TableCell sx={cellSx}>
@@ -265,24 +282,28 @@ export default function HoleLab() {
               </TableRow>
             </TableHead>
             <TableBody>
-              {GROUND_ROWS.map((g) => (
-                <TableRow key={g.name}>
-                  <TableCell sx={cellSx}>{g.name}</TableCell>
-                  <TableCell sx={cellSx}>{climbWords(g.climbs)}</TableCell>
-                  <TableCell sx={cellSx} align="right">
-                    {g.size.toFixed(2)}
-                  </TableCell>
-                  <TableCell sx={cellSx} align="right">
-                    {Math.round(12 * g.size)} to {Math.round(26 * g.size)} yd
-                  </TableCell>
-                  <TableCell sx={cellSx} align="right">
-                    {g.box ? `up to ${g.box} yd` : "-"}
-                  </TableCell>
-                  <TableCell sx={cellSx} align="right">
-                    up to {g.hills} yd
-                  </TableCell>
-                </TableRow>
-              ))}
+              {GROUND_ROWS.map(({ name, course }) => {
+                const size = climbSize(course);
+                const { box, hills } = GROUND_ODDS[course.terrain];
+                return (
+                  <TableRow key={name}>
+                    <TableCell sx={cellSx}>{name}</TableCell>
+                    <TableCell sx={cellSx}>{climbWords(course)}</TableCell>
+                    <TableCell sx={cellSx} align="right">
+                      {size.toFixed(2)}
+                    </TableCell>
+                    <TableCell sx={cellSx} align="right">
+                      {Math.round(12 * size)} to {Math.round(26 * size)} yd
+                    </TableCell>
+                    <TableCell sx={cellSx} align="right">
+                      {box ? `up to ${box} yd` : "-"}
+                    </TableCell>
+                    <TableCell sx={cellSx} align="right">
+                      up to {hills} yd
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
             </TableBody>
           </Table>
         </Section>
