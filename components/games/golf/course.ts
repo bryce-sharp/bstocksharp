@@ -497,14 +497,15 @@ function layout(rng: Rng, id: ShapeId): Layout {
   }
 }
 
-/** The hole's par, feature and shape for a seed; a feature asked for (and fit for the course) sets the par and shape to ones it can have. */
-function pickPlan(seed: string, course: Course, asked?: Feature): { par: Par; feature: Feature; shape: ShapeId } {
+/** The hole's par, feature and shape for a seed; a feature asked for (and fit for the course) sets the par and shape to ones it can have, and a par asked for is kept when the feature allows it. */
+function pickPlan(seed: string, course: Course, asked?: Feature, askedPar?: Par): { par: Par; feature: Feature; shape: ShapeId } {
   const rng = makeRng(`golf-plan:${seed}`);
   const parRoll = rng.next();
   const featureRoll = rng.next();
   const shapeRoll = rng.next();
   const forced = asked && featureFits(asked, course) ? asked : null;
-  const pars = forced ? PARS.filter((p) => FEATURE_ODDS[forced].pars[p]) : PARS;
+  const allowed = forced ? PARS.filter((p) => FEATURE_ODDS[forced].pars[p]) : PARS;
+  const pars = askedPar && allowed.includes(askedPar) ? [askedPar] : allowed;
   const par = byWeight(pars, (p) => PAR_ODDS[p], parRoll);
   const feature = forced ?? byWeight(FEATURES, (f) => featureWeight(f, par, course), featureRoll);
   const shape = byWeight(shapesFor(par, feature), (s) => SHAPE_ODDS[s].weight, shapeRoll);
@@ -584,7 +585,7 @@ function bucketize(path: Point[]): Map<number, number[]> {
 const radiusToward = (b: Blob, phi: number) => 1 / Math.hypot(Math.sin(phi) / b.rx, Math.cos(phi) / b.ry);
 
 /** The hole for a seed: the same seed always gives the same hole. `feature` asks for a hole built around that feature, when the course can have it; its par and shape then come from the ones that feature fits. */
-export const generateHole = (seed: string, pick: { course?: Course; feature?: Feature } = {}) => build(seed, false, pick.course ?? pickCourse(seed), pick.feature);
+export const generateHole = (seed: string, pick: { course?: Course; feature?: Feature; par?: Par } = {}) => build(seed, false, pick.course ?? pickCourse(seed), pick.feature, pick.par);
 
 /** A practice range: one wide, straight, calm fairway with nothing in the way. */
 export const generateRange = () => build("range", true, PARKLAND);
@@ -841,13 +842,13 @@ function shapeFeature(h: Hole, feature: Feature, bend: -1 | 0 | 1, rng: Rng): st
 const RANGE_LENGTH = 320;
 
 /** `asked` is a feature to build the hole around, when the course can have it. */
-function build(seed: string, range: boolean, course: Course, asked?: Feature): Hole {
+function build(seed: string, range: boolean, course: Course, asked?: Feature, askedPar?: Par): Hole {
   const desert = course.terrain === "desert";
   const lakes = course.terrain === "lakes";
   const coastal = course.terrain === "coastal";
   const mountains = course.terrain === "mountains";
   const rng = makeRng(`golf:${seed}`);
-  const pick = range ? null : pickPlan(seed, course, asked);
+  const pick = range ? null : pickPlan(seed, course, asked, askedPar);
   const par = pick?.par ?? 4;
   const feature = pick?.feature ?? "none";
   const plan: Layout = pick ? layout(rng, pick.shape) : { legs: [[RANGE_LENGTH, 0]], shape: "RANGE", bunkers: 0, guard: null, bend: 0 };
