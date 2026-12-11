@@ -1,16 +1,18 @@
-import { makeRng } from "@/components/games/daily";
+import { makeRng, type Rng } from "@/components/games/daily";
 import { arrowCell } from "@/components/misc/winter/canvas";
 import { CELL_ASPECT, Grid, SPACE, clamp, mix, noise1, noise2, paintSpruce, scale, type Rgb, type SpruceLook } from "@/components/misc/winter/paint";
 import { figureCells, type FigureCell, type FigureDef } from "@/components/misc/winter/figures";
-import { Surface, dist, groundAt, heading, heightAt, inBlob, nearest, pointAlong, slopeAt, toward, treeReach, underTree, type Contour, type Hole, type Point, type SurfaceId } from "./course";
+import { Surface, dist, groundAt, heading, heightAt, inBlob, nearest, pointAlong, reliefAt, slopeAt, toward, treeReach, underTree, wildOf, type Contour, type Hole, type Point, type SurfaceId, type Terrain, type Tree } from "./course";
+import { reliefGrade, reliefHeight, type Relief } from "./relief";
 import { BALL_CELL } from "./golfers";
 import { PUTTER, SAMPLE_HZ, plannedCarry, quarterCarries, shotReach, type Ball, type Sample } from "./shot";
 import { lightOf, type Light, type Weather } from "./sky";
 
 // The hole drawn in text cells: behind the golfer, with real perspective, and from above as a map.
 
-/** The camera, tuned by eye in the mockup: `fov` is the field of view in degrees, `back` the yards from the camera to the ball, `horizon` the sky line's share of the height, and `curve` how much far ground bends up so it gets more rows. */
-const VIEW = { fov: 30, back: 45, horizon: 0.2, curve: 0.5 };
+/** The camera, tuned by eye in the mockup: `fov` is the field of view in degrees, `back` the yards from the camera to the ball, `horizon` the sky line's share of the height, and `curve` how much far ground bends up so it gets more rows; real hills bend it less. */
+const VIEW = { fov: 30, back: 45, horizon: 0.2, curve: 0.5, hillCurve: 0.25 };
+const bendOf = (relief: Relief | null) => (relief ? VIEW.hillCurve : VIEW.curve) / 1000;
 /** A laptop screen is about this many text columns per row; `fov` spans that width, so a narrow phone shows the middle of the same view, with the world and the golfer in the same proportion. */
 const WIDE = 1.9;
 const focalFor = (cols: number, rows: number) => (Math.max(cols, rows * WIDE) * CELL_ASPECT) / 2 / Math.tan((VIEW.fov * Math.PI) / 360);
@@ -40,6 +42,8 @@ export type Camera = {
   range: number;
   /** Trees just behind `ball`, looking along `aim`, are left out so they never hide the golfer; null keeps every tree. */
   cull: { ball: Point; aim: number } | null;
+  /** A mountain hole's hills, which everything stands on; null on flat ground. */
+  relief: Relief | null;
   cols: number;
   rows: number;
 };
@@ -50,17 +54,26 @@ export function makeCamera(hole: Hole, ball: Ball, aim: number, club: number, co
   // A putt is short, so the camera comes in close enough to spread its marks over the green.
   const s = putt ? { ...VIEW, back: clamp(plannedCarry(hole, ball, PUTTER, 1) * 1.8, 8, VIEW.back) } : VIEW;
   const past = putt ? PUTT_PAST : PAST_HOLE;
-  const reach = shotReach(hole, ball, club);
+  const reach = shotReach(hole, ball, club, aim);
   const focal = focalFor(cols, rows);
   const cy = rows / 2;
-  const bend = s.curve / 1000;
+  const bend = bendOf(hole.relief);
   const d = toward(aim);
   const range = s.back + past + clamp(Math.max(...hole.path.map((p) => (p.x - ball.x) * d.x + (p.y - ball.y) * d.y)), 0, reach);
+  const ground = reliefAt(hole, ball.x, ball.y);
   const below = (h: number, at: number) => Math.atan((h - bend * at * at) / at);
   const spread = Math.atan((rows * BALL_ROW - cy) / focal) - Math.atan((rows * s.horizon - cy) / focal);
-  const spreadAt = (h: number) => below(h, s.back) - below(h, range);
+  // On a hill, whichever ground along the aim shows highest meets the sky line instead of the far edge: (distance from the camera, height above the ball) for each.
+  const marks = hole.relief
+    ? Array.from({ length: Math.ceil((range - s.back) / 12) }, (_, k) => {
+        const at = Math.min(range - s.back, 20 + k * 12);
+        return [s.back + at, reliefAt(hole, ball.x + d.x * at, ball.y + d.y * at) - ground];
+      })
+    : [[range, 0]];
+  const spreadAt = (h: number) => below(h, s.back) - Math.min(...marks.map(([at, z]) => below(h - z, at)));
   // The angle between the ball and the far edge grows with height up to a peak, then shrinks, so search below the peak only.
-  let lo = 0.3;
+  const least = 0.3;
+  let lo = least;
   let hi = 400;
   for (let k = 0; k < 60; k++) {
     const [a, b] = [lo + (hi - lo) / 3, hi - (hi - lo) / 3];
@@ -68,26 +81,37 @@ export function makeCamera(hole: Hole, ball: Ball, aim: number, club: number, co
     else hi = b;
   }
   hi = lo;
-  lo = 0.3;
+  lo = least;
   for (let k = 0; k < 40; k++) {
     const h = (lo + hi) / 2;
     if (spreadAt(h) < spread) lo = h;
     else hi = h;
   }
-  const height = lo;
+  let height = lo;
+  const back = { x: ball.x - d.x * s.back, y: ball.y - d.y * s.back };
+  if (hole.relief) {
+    // The camera stays above the hill behind the ball, and high enough to see the ball over any rise in between.
+    height = Math.max(height, reliefAt(hole, back.x, back.y) + 2 - ground);
+    for (let k = 1; k < 24; k++) {
+      const t = k / 24;
+      const hill = reliefAt(hole, back.x + (ball.x - back.x) * t, back.y + (ball.y - back.y) * t) - ground + bend * (t * s.back) ** 2 + 0.8 * (1 - t);
+      const line = height + (bend * s.back * s.back + 0.3 - height) * t;
+      if (line < hill) height += (hill - line) / (1 - t);
+    }
+  }
   const pitch = below(height, s.back) - Math.atan((rows * BALL_ROW - cy) / focal);
-  const eye: Vec3 = [ball.x - d.x * s.back, ball.y - d.y * s.back, height];
-  return cameraAt(eye, aim, pitch, { cull: { ball, aim }, range, horizon: rows * s.horizon }, cols, rows);
+  const eye: Vec3 = [back.x, back.y, ground + height];
+  return cameraAt(eye, aim, pitch, { cull: { ball, aim }, range, horizon: rows * s.horizon, relief: hole.relief }, cols, rows);
 }
 
-/** A camera at `eye` facing `yaw` and tilted down by `pitch`; `horizon` is the first row that can show ground. */
-function cameraAt(eye: Vec3, yaw: number, pitch: number, o: Pick<Camera, "cull" | "range" | "horizon">, cols: number, rows: number): Camera {
+/** A camera at `eye` facing `yaw` and tilted down by `pitch`; `horizon` is the first row that can show ground, and `bend`, when given, replaces the terrain's curve. */
+function cameraAt(eye: Vec3, yaw: number, pitch: number, o: Pick<Camera, "cull" | "range" | "horizon" | "relief"> & { bend?: number }, cols: number, rows: number): Camera {
   const focal = focalFor(cols, rows);
   const d = toward(yaw);
   const f: Vec3 = [d.x * Math.cos(pitch), d.y * Math.cos(pitch), -Math.sin(pitch)];
   const r: Vec3 = [d.y, -d.x, 0];
   const u: Vec3 = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
-  return { eye, f, r, u, focal, cx: cols / 2, cy: rows / 2, horizon: o.horizon, yaw, bend: VIEW.curve / 1000, range: o.range, cull: o.cull, cols, rows };
+  return { eye, f, r, u, focal, cx: cols / 2, cy: rows / 2, horizon: o.horizon, yaw, bend: o.bend ?? bendOf(o.relief), range: o.range, cull: o.cull, relief: o.relief, cols, rows };
 }
 
 /** How long the opening flyover lasts, and when its parts end: circling the green, then flying back up the hole; the drop onto the golfer follows. */
@@ -112,19 +136,23 @@ function alongHole(hole: Hole, a: Point, sa: number, b: Point, sb: number, u: nu
 
 /** The flyover at `t` (0 to 1): it circles the green, flies back as its gaze slides down the fairway, then drops onto `play`, leaving out its trees. */
 export function introCamera(hole: Hole, play: Camera, t: number): Camera {
-  const { cols, rows, cull } = play;
+  const { cols, rows, cull, relief } = play;
   // Far enough that no tree ever crosses the far edge while the camera flies over the hole.
   const range = hole.length + VIEW.back + TOP.back + 2 * PAST_HOLE;
-  const bend = VIEW.curve / 1000;
+  const bend = bendOf(relief);
+  // On a mountain hole the heights count from the ground: the green's for the orbit, the ball's for the drop, and never less than a clear height over the hills.
+  const pinZ = reliefAt(hole, hole.pin.x, hole.pin.y);
+  const ballZ = cull ? reliefAt(hole, cull.ball.x, cull.ball.y) : 0;
+  const clear = (eye: Vec3): Vec3 => (relief ? [eye[0], eye[1], Math.max(eye[2], reliefAt(hole, eye[0], eye[1]) + 25)] : eye);
   const approach = heading(hole.pin, pointAlong(hole, hole.length - 60));
-  const orbitEye = (angle: number): Vec3 => [hole.pin.x + Math.sin(angle) * ORBIT.out, hole.pin.y + Math.cos(angle) * ORBIT.out, ORBIT.up];
+  const orbitEye = (angle: number): Vec3 => clear([hole.pin.x + Math.sin(angle) * ORBIT.out, hole.pin.y + Math.cos(angle) * ORBIT.out, pinZ + ORBIT.up]);
   const ahead = toward(play.yaw);
-  const top: Vec3 = [play.eye[0] - ahead.x * TOP.back, play.eye[1] - ahead.y * TOP.back, TOP.up];
+  const top: Vec3 = clear([play.eye[0] - ahead.x * TOP.back, play.eye[1] - ahead.y * TOP.back, ballZ + TOP.up]);
   // The drop starts tilted down far enough that the play view's far edge is above the screen, so far scenery drops out unseen.
   const far = play.range + TOP.back - 40;
   const tilt = clamp(Math.atan2(TOP.up - bend * far * far, far) + Math.atan(play.cy / play.focal), TOP.pitch, TOP.steepest);
-  // Where even the steepest tilt shows ground past that edge, the drop's far edge starts at the farthest ground in view and closes in.
-  const first = cameraAt(top, play.yaw, tilt, { cull, range: Infinity, horizon: 0 }, cols, rows);
+  // Where even the steepest tilt shows ground past that edge, the drop's far edge starts at the farthest ground in view and closes in; that measure takes flat ground, so it uses the height above the ball.
+  const first = cameraAt([top[0], top[1], top[2] - ballZ], play.yaw, tilt, { cull, range: Infinity, horizon: 0, relief: null, bend }, cols, rows);
   const extra = Math.max(0, Math.min(range, Math.max(groundDistance(first, 0, 0), groundDistance(first, cols / 2, 0))) - play.range - TOP.back);
   // The ground the drop's first view looks at, where its tilt meets the bent ground straight ahead.
   const tan = Math.tan(tilt);
@@ -132,7 +160,7 @@ export function introCamera(hole: Hole, play: Camera, t: number): Camera {
   const landing = { x: top[0] + ahead.x * reach, y: top[1] + ahead.y * reach };
   const facing = (eye: Vec3, at: Point) => {
     const d = Math.hypot(at.x - eye[0], at.y - eye[1]);
-    return cameraAt(eye, heading({ x: eye[0], y: eye[1] }, at), Math.atan2(eye[2] - bend * d * d, d), { cull, range, horizon: 0 }, cols, rows);
+    return cameraAt(eye, heading({ x: eye[0], y: eye[1] }, at), Math.atan2(eye[2] - reliefAt(hole, at.x, at.y) - bend * d * d, d), { cull, range, horizon: 0, relief }, cols, rows);
   };
   if (t < INTRO_GREEN) return facing(orbitEye(approach + ORBIT.swing * (1 - ease(t / INTRO_GREEN))), hole.pin);
   if (t < INTRO_BACK) {
@@ -140,7 +168,7 @@ export function introCamera(hole: Hole, play: Camera, t: number): Camera {
     const u = ease(v);
     const from = orbitEye(approach);
     const p = alongHole(hole, { x: from[0], y: from[1] }, hole.length - ORBIT.out, { x: top[0], y: top[1] }, 0, u);
-    const eye: Vec3 = [p.x, p.y, ORBIT.up + (TOP.up - ORBIT.up) * u + RISE * Math.sin(Math.PI * u)];
+    const eye = clear([p.x, p.y, from[2] + (top[2] - from[2]) * u + RISE * Math.sin(Math.PI * u)]);
     // The gaze holds on the pin, then slides back down the middle of the hole to where the drop first looks.
     const w = ease(clamp((v - 0.35) / 0.65, 0, 1));
     return facing(eye, alongHole(hole, hole.pin, hole.length, landing, nearest(hole, landing.x, landing.y).along, w));
@@ -150,10 +178,11 @@ export function introCamera(hole: Hole, play: Camera, t: number): Camera {
   const pitch = tilt + (-Math.asin(play.f[2]) - tilt) * u;
   // The far edge stays where the play view's far edge is, so no tree crosses it on the way down.
   const edge = play.range + Math.hypot(eye[0] - play.eye[0], eye[1] - play.eye[1]) + extra * (1 - u);
-  return cameraAt(eye, play.yaw, pitch, { cull, range: edge, horizon: 0 }, cols, rows);
+  return cameraAt(eye, play.yaw, pitch, { cull, range: edge, horizon: 0, relief }, cols, rows);
 }
 
-const lift = (cam: Camera, x: number, y: number) => cam.bend * ((x - cam.eye[0]) ** 2 + (y - cam.eye[1]) ** 2);
+/** How high the ground at (x, y) shows: its hills, plus the bend that lifts far ground. */
+const lift = (cam: Camera, x: number, y: number) => cam.bend * ((x - cam.eye[0]) ** 2 + (y - cam.eye[1]) ** 2) + (cam.relief ? reliefHeight(cam.relief, x, y) : 0);
 
 export function project(cam: Camera, x: number, y: number, z: number): { col: number; row: number; depth: number } | null {
   const dx = x - cam.eye[0];
@@ -167,22 +196,52 @@ export function project(cam: Camera, x: number, y: number, z: number): { col: nu
 }
 
 const PINE: Rgb = [0.18, 0.42, 0.26];
+const CACTUS: Rgb = [0.26, 0.4, 0.3];
+const MESA: Rgb = [0.6, 0.34, 0.22];
+const PALM: Rgb = [0.24, 0.44, 0.24];
+const PEAK_ROCK: Rgb = [0.42, 0.43, 0.48];
+const TRUNK: Rgb = [0.42, 0.32, 0.2];
+/** What grows or breaks where water meets land: reeds on a lake, surf on the coast, in about `share` of those cells. */
+const SHORE: Partial<Record<Terrain, { ch: string; color: Rgb; share: number }>> = {
+  lakes: { ch: "i", color: [0.62, 0.64, 0.34], share: 0.5 },
+  coastal: { ch: "~", color: [0.96, 0.96, 0.94], share: 0.8 },
+};
+const KINDS = Object.keys(Surface).length;
 const lit = (c: Rgb, t: Rgb): Rgb => [c[0] * t[0], c[1] * t[1], c[2] * t[2]];
 const WHITE: Rgb = [0.96, 0.96, 0.94];
 const FLAG: Rgb = [1, 0.84, 0.2];
 export const AIM: Rgb = [1, 0.92, 0.55];
 
-type Look = { color: Rgb; chars: string };
-/** Each surface's color and characters, darkest first; the characters keep surfaces apart without relying on color. */
+/** A surface's color, its characters in the 3D view (darkest first) and on the map, and the map's color when it differs. */
+type Look = { color: Rgb; chars: string; map: string; mapColor?: Rgb };
+/** Each surface's look; the characters keep surfaces apart without relying on color. */
 const LOOKS: Record<SurfaceId, Look> = {
-  [Surface.Trees]: { color: [0.2, 0.36, 0.16], chars: ".,:;" },
-  [Surface.Rough]: { color: [0.28, 0.54, 0.22], chars: ",;:\"" },
-  [Surface.Fairway]: { color: [0.4, 0.72, 0.3], chars: "-=" },
-  [Surface.Tee]: { color: [0.46, 0.78, 0.34], chars: "=" },
-  [Surface.Fringe]: { color: [0.42, 0.74, 0.32], chars: "+" },
-  [Surface.Green]: { color: [0.52, 0.86, 0.4], chars: "_" },
-  [Surface.Sand]: { color: [0.94, 0.86, 0.64], chars: "*%%" },
-  [Surface.Water]: { color: [0.3, 0.52, 0.86], chars: "-~" },
+  [Surface.Trees]: { color: [0.2, 0.36, 0.16], chars: ".,:;", map: "^", mapColor: scale(PINE, 0.9) },
+  [Surface.Rough]: { color: [0.28, 0.54, 0.22], chars: ",;:\"", map: '"' },
+  [Surface.Fairway]: { color: [0.4, 0.72, 0.3], chars: "-=", map: "=" },
+  [Surface.Tee]: { color: [0.46, 0.78, 0.34], chars: "=", map: "#" },
+  [Surface.Fringe]: { color: [0.42, 0.74, 0.32], chars: "+", map: "+" },
+  [Surface.Green]: { color: [0.52, 0.86, 0.4], chars: "_", map: "@" },
+  [Surface.Sand]: { color: [0.94, 0.86, 0.64], chars: "*%%", map: "%" },
+  [Surface.Water]: { color: [0.3, 0.52, 0.86], chars: "-~", map: "~" },
+  [Surface.Desert]: { color: [0.8, 0.64, 0.42], chars: ".`'", map: "." },
+  [Surface.Deep]: { color: [0.46, 0.5, 0.26], chars: "/|\\", map: "w" },
+  [Surface.Rock]: { color: [0.56, 0.54, 0.5], chars: "nmM", map: "M" },
+  [Surface.Chasm]: { color: [0.4, 0.36, 0.33], chars: "H#", map: "V" },
+};
+/** Each terrain's looks: the desert's scrub, where parkland has trees, is dry brush with its own characters. */
+const TERRAIN_LOOKS: Record<Terrain, Record<SurfaceId, Look>> = {
+  parkland: LOOKS,
+  lakes: LOOKS,
+  coastal: { ...LOOKS, [Surface.Desert]: { color: [0.92, 0.84, 0.64], chars: ".`'", map: "." } },
+  desert: { ...LOOKS, [Surface.Trees]: { color: [0.46, 0.4, 0.26], chars: "iv", map: "v" } },
+  mountains: LOOKS,
+};
+/** The mark for a tree that stands in play, on the map and in the side view. */
+const TREE_MARK: Record<Tree["kind"], { map: string; top: string; body: string; color: Rgb }> = {
+  pine: { map: "A", top: "^", body: "A", color: scale(PINE, 1.5) },
+  cactus: { map: "Y", top: "Y", body: "|", color: scale(CACTUS, 1.5) },
+  palm: { map: "T", top: "T", body: "|", color: scale(PALM, 1.5) },
 };
 
 /** How lit a spot of ground is, 0 to 1: mowing stripes, tufts and ripples. */
@@ -198,6 +257,10 @@ function shade(surface: SurfaceId, along: number, x: number, y: number): number 
       return 0.6 + 0.15 * noise2(x * 0.25, y * 0.25);
     case Surface.Sand:
       return 0.55 + 0.45 * noise2(x * 2.1, y * 2.1);
+    case Surface.Desert:
+      return 0.3 + 0.65 * noise2(x * 0.5 + y * 0.2, y * 1.4 - x * 0.3);
+    case Surface.Deep:
+      return 0.2 + 0.75 * noise2(x * 1.2, y * 0.7);
     default:
       return 0.5 + 0.5 * noise2(x * 0.6, y * 0.6);
   }
@@ -305,9 +368,77 @@ function slopeMark(cam: Camera, hole: Hole, p: Point, across: boolean): { ch: st
   return a && b ? { ch: lineChar(b.col - a.col, b.row - a.row), steep } : null;
 }
 
+/** Rays' meeting points with the ground, reused from view to view: x, y and distance along the ground for each ray, NaN for sky. */
+let rayHits = new Float64Array(0);
+
+/** Where each of `rays` by `rays` rays per cell meets the ground, from row `first` down. On flat ground that is worked out directly; on a hill each column of rays marches out from the bottom of the screen up, each ray starting where the one below it met the ground, since a higher ray never meets nearer ground. */
+function castRays(cam: Camera, rays: number, first: number): Float64Array {
+  const { cols, rows, eye, f, r, u, focal, cx, cy, relief } = cam;
+  const wide = cols * rays;
+  const size = wide * rows * rays * 3;
+  if (rayHits.length < size) rayHits = new Float64Array(size);
+  const hits = rayHits;
+  const put = (sr: number, sc: number, x: number, y: number, d: number) => {
+    const i = (sr * wide + sc) * 3;
+    hits[i] = x;
+    hits[i + 1] = y;
+    hits[i + 2] = d;
+  };
+  for (let col = 0; col < cols; col++) {
+    for (let sx = 0; sx < rays; sx++) {
+      const sc = col * rays + sx;
+      const ux = ((col + (sx + 0.5) / rays - cx) * CELL_ASPECT) / focal;
+      let s = 0.2;
+      let sky = false;
+      for (let sr = rows * rays - 1; sr >= first * rays; sr--) {
+        const row = Math.floor(sr / rays);
+        const uy = (cy - (row + ((sr % rays) + 0.5) / rays)) / focal;
+        const dx = f[0] + r[0] * ux + u[0] * uy;
+        const dy = f[1] + r[1] * ux + u[1] * uy;
+        const dz = f[2] + u[2] * uy;
+        if (!relief) {
+          const t = hitGround(cam, dx, dy, dz);
+          if (t === null) put(sr, sc, NaN, NaN, NaN);
+          else put(sr, sc, eye[0] + dx * t, eye[1] + dy * t, t * Math.hypot(dx, dy));
+          continue;
+        }
+        const flat = Math.hypot(dx, dy);
+        if (sky || flat < 1e-6) {
+          put(sr, sc, sky ? NaN : eye[0], sky ? NaN : eye[1], sky ? NaN : 0);
+          continue;
+        }
+        const [ex, ey, climb] = [dx / flat, dy / flat, dz / flat];
+        const gap = (d: number) => eye[2] + climb * d - reliefHeight(relief, eye[0] + ex * d, eye[1] + ey * d) - cam.bend * d * d;
+        let g = gap(s);
+        for (let d = s; g > 0; ) {
+          const next = d + 0.4 + d * 0.012;
+          if (next > cam.range) {
+            sky = true;
+            break;
+          }
+          const ahead = gap(next);
+          if (ahead <= 0) s = d + ((next - d) * g) / (g - ahead);
+          [d, g] = [next, ahead];
+        }
+        if (sky) put(sr, sc, NaN, NaN, NaN);
+        else put(sr, sc, eye[0] + ex * s, eye[1] + ey * s, s);
+      }
+    }
+  }
+  return hits;
+}
+
+/** How much a hill's slope brightens or darkens its ground, lit from behind the camera and to its left: 1 on level ground. */
+function slopeLight(cam: Camera, grade: Point): number {
+  const [fx, fy, rx, ry] = [Math.sin(cam.yaw), Math.cos(cam.yaw), cam.r[0], cam.r[1]];
+  const lx = -0.6 * fx - 0.8 * rx;
+  const ly = -0.6 * fy - 0.8 * ry;
+  return clamp((1 - grade.x * lx - grade.y * ly) / Math.hypot(grade.x, grade.y, 1), 0.4, 1.4);
+}
+
 /** The still picture for `cam`; `rays` is rays per cell each way, 2 for a still view and 1 (four times fewer) for a moving one. `looks` draws the green's slopes that stand still. */
 export function renderView(hole: Hole, cam: Camera, rays = 2, looks: readonly SlopeLook[] = []): View {
-  const { cols, rows, eye, f, r, u, focal, cx, cy } = cam;
+  const { cols, rows, eye, focal, cx, relief } = cam;
   const light = lightOf(hole.sky);
   const depth = hole.contour && looks.includes("shade") ? hole.contour : null;
   const lines = hole.contour !== null && looks.includes("lines");
@@ -315,8 +446,16 @@ export function renderView(hole: Hole, cam: Camera, rays = 2, looks: readonly Sl
   const grid = new Grid(cols, rows);
   const water: number[] = [];
   const groundTop = new Int16Array(cols).fill(rows);
-  const counts = new Uint8Array(8);
-  const first = Math.max(0, Math.floor(Math.min(cam.horizon, rows * 0.2) - 2));
+  const counts = new Uint8Array(KINDS);
+  const looks3d = TERRAIN_LOOKS[hole.course.terrain];
+  const edge = SHORE[hole.course.terrain];
+  const seaward = new Uint8Array(cols);
+  // Hills can rise above the sky line, so a hilly view looks for ground from the top row.
+  const first = relief ? 0 : Math.max(0, Math.floor(Math.min(cam.horizon, rows * 0.2) - 2));
+  const ground = castRays(cam, rays, first);
+  const wide = cols * rays;
+  /** How far away the ground in each cell is, so a hill can hide the trees behind it. */
+  const groundDist = relief ? new Float32Array(cols * rows).fill(Infinity) : null;
   for (let row = first; row < rows; row++) {
     for (let col = 0; col < cols; col++) {
       counts.fill(0);
@@ -324,22 +463,22 @@ export function renderView(hole: Hole, cam: Camera, rays = 2, looks: readonly Sl
       let bright = 0;
       let low = Infinity;
       let high = -Infinity;
+      let away = 0;
+      const mid = { x: 0, y: 0 };
       const sum: Rgb = [0, 0, 0];
       for (let sy = 0; sy < rays; sy++) {
         for (let sx = 0; sx < rays; sx++) {
-          const ux = ((col + (sx + 0.5) / rays - cx) * CELL_ASPECT) / focal;
-          const uy = (cy - (row + (sy + 0.5) / rays)) / focal;
-          const dx = f[0] + r[0] * ux + u[0] * uy;
-          const dy = f[1] + r[1] * ux + u[1] * uy;
-          const t = hitGround(cam, dx, dy, f[2] + u[2] * uy);
-          if (t === null) continue;
-          const gx = eye[0] + dx * t;
-          const gy = eye[1] + dy * t;
+          const i = ((row * rays + sy) * wide + col * rays + sx) * 3;
+          const gx = ground[i];
+          if (Number.isNaN(gx)) continue;
+          const gy = ground[i + 1];
           const g = groundAt(hole, gx, gy);
           const fog = clamp((Math.hypot(gx - eye[0], gy - eye[1]) - light.fogFrom) / 520, 0, 1) ** 0.7 * light.fog;
-          const l = shade(g.surface, g.along, gx, gy);
+          // A hill's slopes facing the light are brighter, and those facing away darker, in both color and character.
+          const shine = relief ? slopeLight(cam, reliefGrade(relief, gx, gy)) : 1;
+          const l = relief ? Math.min(0.999, shade(g.surface, g.along, gx, gy) * shine) : shade(g.surface, g.along, gx, gy);
           // Far ground turns grey and a little dimmer, never brighter than near grass, so distance reads softly on the dark screen.
-          let c = scale(mix(lit(scale(LOOKS[g.surface].color, 0.75 + 0.45 * l), light.tint), light.haze, fog), 1 - 0.35 * fog);
+          let c = scale(mix(lit(scale(looks3d[g.surface].color, (0.75 + 0.45 * l) * (relief ? Math.sqrt(shine) : 1)), light.tint), light.haze, fog), 1 - 0.35 * fog);
           if ((depth || lines) && onGreen(g.surface)) {
             const z = heightAt(hole, gx, gy);
             if (depth) c = scale(c, depthShade(z, depth));
@@ -349,25 +488,35 @@ export function renderView(hole: Hole, cam: Camera, rays = 2, looks: readonly Sl
           counts[g.surface]++;
           hits++;
           bright += l;
+          away += ground[i + 2];
+          mid.x += gx;
+          mid.y += gy;
           for (let k = 0; k < 3; k++) sum[k] += c[k];
         }
       }
       if (hits * 2 < rays * rays) continue;
-      if (row < groundTop[col]) groundTop[col] = row;
+      if (groundDist) groundDist[row * cols + col] = away / hits;
       let surface: SurfaceId = Surface.Trees;
-      for (let s = 1; s < 8; s++) if (counts[s] > counts[surface]) surface = s as SurfaceId;
-      const chars = LOOKS[surface].chars;
+      for (let s = 1; s < KINDS; s++) if (counts[s] > counts[surface]) surface = s as SurfaceId;
+      if (row < groundTop[col]) {
+        groundTop[col] = row;
+        seaward[col] = surface === Surface.Water ? 1 : 0;
+      }
+      const chars = looks3d[surface].chars;
       const ch = chars[clamp(Math.floor((bright / hits) * chars.length), 0, chars.length - 1)];
-      grid.put(col, row, ch, scale(sum, 1 / hits));
-      if (surface === Surface.Water) water.push(row * cols + col);
+      const shore = edge && surface === Surface.Water && counts[Surface.Water] < hits && hash(col, row) < edge.share;
+      grid.put(col, row, shore ? edge.ch : ch, shore ? mix(scale(sum, 1 / hits), lit(edge.color, light.tint), 0.6) : scale(sum, 1 / hits));
+      if (surface === Surface.Water && !shore) water.push(row * cols + col);
+      // On a hill the cell's own ground stands in for the flat ground under its middle.
+      const spot = () => (relief ? { x: mid.x / hits, y: mid.y / hits } : groundPoint(cam, col + 0.5, row + 0.5));
       if (lines && onGreen(surface) && Math.floor(low / CONTOUR_STEP) !== Math.floor(high / CONTOUR_STEP)) {
-        const p = groundPoint(cam, col + 0.5, row + 0.5);
+        const p = spot();
         const mark = p && slopeMark(cam, hole, p, true);
         if (mark) grid.put(col, row, mark.ch, markColor(mark.steep, light.tint));
       }
       // Arrows sit on every second row and every fifth column, staggered.
       if (arrows && onGreen(surface) && row % 2 === 0 && (col + (row % 4 ? 2 : 0)) % 5 === 0) {
-        const p = groundPoint(cam, col + 0.5, row + 0.5);
+        const p = spot();
         const mark = p && slopeMark(cam, hole, p, false);
         if (mark) grid.put(col, row, mark.ch, markColor(mark.steep, light.tint));
       }
@@ -380,6 +529,23 @@ export function renderView(hole: Hole, cam: Camera, rays = 2, looks: readonly Sl
     .map((t) => ({ t, d: (t.x - eye[0]) ** 2 + (t.y - eye[1]) ** 2 }))
     .sort((a, b) => a.d - b.d)
     .map(({ t }) => t);
+  const paintTree = (t: Tree, col: number, base: number, h: number, distance: number) => {
+    const depth = clamp(1.08 - distance / 420, 0.22, 1);
+    const far = (c: Rgb) => scale(mix(light.haze, c, depth), 0.7 + 0.5 * depth);
+    if (t.kind === "cactus") {
+      paintCactus(grid, taken, col, base, h, far(CACTUS), makeRng(`tree:${t.seed}`));
+      return;
+    }
+    if (t.kind === "palm") {
+      paintPalm(grid, taken, col, base, h, far(TRUNK), far(PALM), makeRng(`tree:${t.seed}`));
+      return;
+    }
+    if (h >= 9) {
+      paintSpruce(grid, makeRng(`tree:${t.seed}`), col, base, Math.round(h), depth, taken, pineLook);
+      return;
+    }
+    paintSmallPine(grid, taken, col, base, h, scale(mix(light.haze, PINE, depth), 0.7 + 0.5 * depth));
+  };
   for (const t of trees) {
     // A tree between the play camera and the ball would hide the golfer, so it is left out; trees beside that line stay.
     if (cam.cull) {
@@ -394,12 +560,22 @@ export function renderView(hole: Hole, cam: Camera, rays = 2, looks: readonly Sl
     const col = Math.floor(base.col);
     if (col < -40 || col > cols + 40) continue;
     const h = base.row - top.row;
-    const depth = clamp(1.08 - base.depth / 420, 0.22, 1);
-    if (h >= 9) {
-      paintSpruce(grid, makeRng(`tree:${t.seed}`), col, Math.round(base.row), Math.round(h), depth, taken, pineLook);
-      continue;
+    // Ground nearer than the tree, such as a ridge in front of it, hides that part of it.
+    const hidden: number[] = [];
+    if (groundDist) {
+      const limit = Math.hypot(t.x - eye[0], t.y - eye[1]) * 0.97 - 3;
+      const span = Math.ceil(h * 0.7) + 3;
+      for (let y = Math.max(0, Math.floor(top.row) - 2); y <= Math.min(rows - 1, Math.round(base.row)); y++) {
+        for (let x = Math.max(0, col - span); x <= Math.min(cols - 1, col + span); x++) {
+          const i = y * cols + x;
+          if (taken[i] || groundDist[i] >= limit) continue;
+          taken[i] = 1;
+          hidden.push(i);
+        }
+      }
     }
-    paintSmallPine(grid, taken, col, Math.round(base.row), h, scale(mix(light.haze, PINE, depth), 0.7 + 0.5 * depth));
+    paintTree(t, col, Math.round(base.row), h, base.depth);
+    for (const i of hidden) taken[i] = 0;
   }
   // The spruce painter is tuned for a winter night; daylight brightens its trees, then the day's light tints them.
   for (let i = 0; i < taken.length; i++) {
@@ -410,20 +586,10 @@ export function renderView(hole: Hole, cam: Camera, rays = 2, looks: readonly Sl
   }
 
   const colAngle = Float32Array.from({ length: cols }, (_, col) => cam.yaw + Math.atan(((col + 0.5 - cx) * CELL_ASPECT) / focal));
-  const hill = scale(mix(light.haze, lit([0.16, 0.3, 0.3], light.tint), 0.45), 0.75);
-  for (let col = 0; col < cols; col++) {
-    const a = colAngle[col];
-    const n = 0.55 * noise1(a * 4 + 7) + 0.3 * noise1(a * 9 + 50) + 0.15 * noise1(a * 21 + 90);
-    const foot = groundTop[col];
-    const ridge = foot - focal * Math.tan(0.11 * clamp(n - 0.15, 0, 1));
-    for (let y = Math.max(0, Math.floor(ridge)); y < foot; y++) {
-      const i = y * cols + col;
-      if (grid.ch[i] !== SPACE || taken[i]) continue;
-      const tip = y === Math.floor(ridge);
-      grid.put(col, y, tip ? "^" : noise2(col * 0.8, y * 1.3) > 0.5 ? ":" : ".", scale(hill, tip ? 1.1 : 0.8 + 0.2 * noise2(col, y)));
-      taken[i] = 1;
-    }
-  }
+  if (hole.course.terrain === "desert") paintMesas(grid, taken, colAngle, groundTop, focal, scale(mix(light.haze, lit(MESA, light.tint), 0.7), 0.95));
+  else if (hole.course.terrain === "mountains") paintPeaks(grid, taken, colAngle, groundTop, focal, scale(mix(light.haze, lit(PEAK_ROCK, light.tint), 0.55), 0.85), scale(mix(light.haze, lit(WHITE, light.tint), 0.7), 0.95));
+  else if (hole.sea) paintHills(grid, taken, colAngle, groundTop, focal, scale(mix(light.haze, lit([0.5, 0.48, 0.32], light.tint), 0.5), 0.8), 0.05, seaward);
+  else paintHills(grid, taken, colAngle, groundTop, focal, scale(mix(light.haze, lit([0.16, 0.3, 0.3], light.tint), 0.45), 0.75));
   // The sun or moon hangs within 40 degrees of the line from tee to pin, so it is usually in view from the tee.
   const orb = heading(hole.tee, hole.pin) + (hole.shift / 100 - 0.5) * 1.4;
   // Only open water ripples; a tree standing in front of it keeps its own characters.
@@ -523,6 +689,174 @@ function drawWeather(frame: Grid, weather: Weather, across: number, time: number
       const y = Math.floor(hash(i, 2) * rows + Math.sin(time * 2 + i) * 0.6);
       for (let k = 0; k < 2 + Math.floor(hash(i, 4) * 3); k++) frame.put(x - k * dir, y, k ? "-" : "~", scale([0.78, 0.84, 0.8], 0.75 - k * 0.12));
     }
+  }
+}
+
+/** Low hills along the horizon, behind the trees, rising up to `rise` radians; none where `open` marks the ground at the horizon as water, so the sea runs out to the sky. */
+function paintHills(grid: Grid, taken: Uint8Array, colAngle: Float32Array, groundTop: Int16Array, focal: number, hill: Rgb, rise = 0.11, open: Uint8Array | null = null) {
+  for (let col = 0; col < grid.cols; col++) {
+    if (open?.[col]) continue;
+    const a = colAngle[col];
+    const n = 0.55 * noise1(a * 4 + 7) + 0.3 * noise1(a * 9 + 50) + 0.15 * noise1(a * 21 + 90);
+    const foot = groundTop[col];
+    const ridge = foot - focal * Math.tan(rise * clamp(n - 0.15, 0, 1));
+    for (let y = Math.max(0, Math.floor(ridge)); y < foot; y++) {
+      const i = y * grid.cols + col;
+      if (grid.ch[i] !== SPACE || taken[i]) continue;
+      const tip = y === Math.floor(ridge);
+      grid.put(col, y, tip ? "^" : noise2(col * 0.8, y * 1.3) > 0.5 ? ":" : ".", scale(hill, tip ? 1.1 : 0.8 + 0.2 * noise2(col, y)));
+      taken[i] = 1;
+    }
+  }
+}
+
+/** Jagged peaks along the horizon, rising up to `rise` radians, with snow on their upper slopes; faces turned to the left catch the light. */
+function paintPeaks(grid: Grid, taken: Uint8Array, colAngle: Float32Array, groundTop: Int16Array, focal: number, rock: Rgb, snow: Rgb, rise = 0.09) {
+  const { cols } = grid;
+  // Folded noise makes sharp summits and ridges.
+  const fold = (a: number, k: number, o: number) => 1 - Math.abs(2 * noise1(a * k + o) - 1);
+  // The peaks rise from the highest treetop or ground near each column, so the far woods never hide them.
+  const canopy = Int16Array.from({ length: cols }, (_, col) => {
+    let y = 0;
+    while (y < groundTop[col] && grid.ch[y * cols + col] === SPACE && !taken[y * cols + col]) y++;
+    return y;
+  });
+  const bases = Int16Array.from({ length: cols }, (_, col) => Math.min(...canopy.subarray(Math.max(0, col - 8), col + 9)));
+  const tops = Float32Array.from({ length: cols }, (_, col) => {
+    const a = colAngle[col];
+    const n = 0.62 * fold(a, 3.1, 7) ** 2 + 0.28 * fold(a, 8.3, 40) + 0.1 * noise1(a * 31 + 90);
+    return bases[col] - focal * Math.tan(rise * clamp(n - 0.12, 0, 1));
+  });
+  for (let col = 0; col < cols; col++) {
+    const foot = groundTop[col];
+    const top = Math.max(0, Math.floor(tops[col]));
+    const left = tops[col - 1] ?? tops[col];
+    const right = tops[col + 1] ?? tops[col];
+    // Snow caps the top part of each peak taller than a few rows.
+    const snowline = bases[col] - top > 2 ? top + (bases[col] - top) * 0.45 : -1;
+    const lit = right < left ? 1.15 : 0.8;
+    for (let y = top; y < foot; y++) {
+      const i = y * cols + col;
+      if (grid.ch[i] !== SPACE || taken[i]) continue;
+      const tip = y === top;
+      const ch = tip ? (left > tops[col] && right > tops[col] ? "^" : right < left ? "/" : "\\") : y < snowline ? (noise2(col * 0.7, y * 1.3) > 0.45 ? "*" : "'") : noise2(col * 0.8, y * 1.3) > 0.5 ? ":" : ".";
+      grid.put(col, y, ch, scale(y < snowline || tip ? snow : rock, lit * (0.85 + 0.15 * noise2(col, y))));
+      taken[i] = 1;
+    }
+  }
+}
+
+/** Flat-topped mesas with steep sides and banded rock along the horizon, over low dunes. */
+function paintMesas(grid: Grid, taken: Uint8Array, colAngle: Float32Array, groundTop: Int16Array, focal: number, rock: Rgb) {
+  const { cols } = grid;
+  const tops = Int16Array.from({ length: cols }, (_, col) => {
+    const a = colAngle[col];
+    const n = 0.6 * noise1(a * 8 + 7) + 0.4 * noise1(a * 17 + 50);
+    // Each stretch of sky about 7 degrees wide has one height, so a mesa's top stays flat or takes one step.
+    const plateau = clamp((n - 0.6) * 18, 0, 1) * (0.5 + 0.5 * noise1(Math.round(a * 8 + 7) * 1.37));
+    const dunes = 0.15 * noise1(a * 25 + 90);
+    return Math.round(groundTop[col] - focal * Math.tan(0.045 * Math.max(plateau, dunes)));
+  });
+  for (let col = 0; col < cols; col++) {
+    const top = Math.max(0, tops[col]);
+    const left = tops[col - 1] ?? top;
+    const right = tops[col + 1] ?? top;
+    for (let y = top; y < groundTop[col]; y++) {
+      const i = y * cols + col;
+      if (grid.ch[i] !== SPACE || taken[i]) continue;
+      const band = y % 3 === 0;
+      const ch = y === top ? (left > top && right > top ? "^" : left > top ? "/" : right > top ? "\\" : "_") : y < left || y < right ? "|" : band ? ":" : ".";
+      grid.put(col, y, ch, scale(rock, y === top ? 1.1 : band ? 0.8 : 0.95));
+      taken[i] = 1;
+    }
+  }
+}
+
+/** A saguaro: a ribbed trunk with one or two arms that bend up, lit on the left; a far one is a "Y". */
+function paintCactus(grid: Grid, taken: Uint8Array, x: number, base: number, h: number, c: Rgb, rng: Rng) {
+  const tall = Math.max(1, Math.round(h));
+  const cells = new Map<number, string>();
+  const put = (dx: number, k: number, ch: string) => cells.set(k * 1000 + dx + 500, ch);
+  if (tall <= 3) {
+    put(0, 0, "Y");
+    for (let k = 1; k < tall; k++) put(0, k, "|");
+  } else {
+    const trunk = tall < 8 ? 1 : tall < 16 ? 2 : 3;
+    const arm = Math.max(1, trunk - 1);
+    const left = -Math.floor((trunk - 1) / 2);
+    const right = left + trunk - 1;
+    const caps = ["n", "()", ".-."];
+    const column = (x0: number, w: number, k0: number, k1: number) => {
+      for (let j = 0; j < w; j++) put(x0 + j, k0, caps[w - 1][j]);
+      for (let k = k0 + 1; k <= k1; k++) for (let j = 0; j < w; j++) put(x0 + j, k, w > 2 && j > 0 && j < w - 1 ? ":" : "|");
+    };
+    column(left, trunk, 0, tall - 1);
+    const sides = rng.next() < 0.5 ? [-1, 1] : [1, -1];
+    const arms = tall < 8 || rng.next() < 0.2 ? 1 : 2;
+    for (let a = 0; a < arms; a++) {
+      const side = sides[a];
+      const elbow = Math.max(2, tall - 1 - Math.round(tall * (0.3 + rng.next() * 0.15) + a * tall * 0.1));
+      const top = Math.max(1, Math.min(elbow - 1, Math.round(elbow - tall * (0.22 + rng.next() * 0.14))));
+      const gap = tall < 8 ? 1 : 1 + Math.round(rng.next());
+      const ax = side < 0 ? left - gap - arm : right + gap + 1;
+      column(ax, arm, top, elbow);
+      for (let j = side < 0 ? ax : right + 1; j <= (side < 0 ? left - 1 : ax + arm - 1); j++) put(j, elbow, "_");
+      put(side < 0 ? ax : ax + arm - 1, elbow, side < 0 ? "\\" : "/");
+    }
+  }
+  for (const [key, ch] of cells) {
+    const dx = (key % 1000) - 500;
+    const row = base - tall + Math.floor(key / 1000);
+    const i = row * grid.cols + x + dx;
+    if (!grid.inside(x + dx, row) || taken[i]) continue;
+    grid.put(x + dx, row, ch, scale(c, !cells.has(key - 1) ? 1.15 : !cells.has(key + 1) ? 0.8 : 1));
+    taken[i] = 1;
+  }
+}
+
+/** A palm: a ringed trunk that curves to one side as it rises, under a crown of drooping fronds with coconuts; a far one is a "T". */
+function paintPalm(grid: Grid, taken: Uint8Array, x: number, base: number, h: number, trunk: Rgb, leaves: Rgb, rng: Rng) {
+  const tall = Math.max(1, Math.round(h));
+  const cells = new Map<number, [string, Rgb]>();
+  const put = (dx: number, k: number, ch: string, c: Rgb) => cells.set(k * 1000 + dx + 500, [ch, c]);
+  if (tall <= 3) {
+    put(0, 0, "T", leaves);
+    for (let k = 1; k < tall; k++) put(0, k, "|", trunk);
+  } else {
+    const crown = tall < 7 ? 1 : 2;
+    const lean = Math.round((rng.next() - 0.5) * tall * 0.35);
+    let prev = 0;
+    for (let k = tall - 1; k >= crown; k--) {
+      const u = (tall - 1 - k) / Math.max(1, tall - 1 - crown);
+      const dx = Math.round(lean * u * u);
+      put(dx, k, dx !== prev ? (lean > 0 ? "/" : "\\") : k % 2 ? ")" : "(", trunk);
+      prev = dx;
+    }
+    put(lean - 1, 0, "\\", leaves);
+    put(lean, 0, "|", leaves);
+    put(lean + 1, 0, "/", leaves);
+    if (crown === 1) {
+      put(lean - 2, 0, "_", leaves);
+      put(lean + 2, 0, "_", leaves);
+    } else {
+      const reach = Math.max(2, Math.round(tall * 0.45));
+      for (let d = 2; d <= reach; d++) {
+        const droop = d > reach * 0.6 ? 1 : 0;
+        put(lean - d, droop, d === reach ? "/" : droop ? "'" : "_", leaves);
+        put(lean + d, droop, d === reach ? "\\" : droop ? "'" : "_", leaves);
+      }
+      put(lean - 1, 1, "/", leaves);
+      put(lean, 1, "@", trunk);
+      put(lean + 1, 1, "\\", leaves);
+    }
+  }
+  for (const [key, [ch, c]] of cells) {
+    const dx = (key % 1000) - 500;
+    const row = base - tall + Math.floor(key / 1000);
+    const i = row * grid.cols + x + dx;
+    if (!grid.inside(x + dx, row) || taken[i]) continue;
+    grid.put(x + dx, row, ch, scale(c, !cells.has(key - 1) ? 1.15 : !cells.has(key + 1) ? 0.8 : 1));
+    taken[i] = 1;
   }
 }
 
@@ -663,7 +997,7 @@ export function drawAim(frame: Grid, cam: Camera, ball: Point, aim: number, mark
 const SIDE_YARDS = 250;
 const SIDE_HEIGHT = 36;
 
-/** The shot from the side, one scale for every club: trees on the aim line, the full swing's arc (an "x" at a tree hit), then the real flight. */
+/** The shot from the side, one scale for every club: the ground along the aim line, trees on it, the full swing's arc (an "x" at a tree hit), then the real flight. On a hill the box also fits the ground's rise and fall. */
 export function drawSide(
   frame: Grid,
   box: { x: number; y: number; w: number; h: number },
@@ -672,20 +1006,27 @@ export function drawSide(
   const { x: x0, y: y0, w, h } = box;
   for (let y = y0; y < y0 + h; y++) frame.ch.fill(32, y * frame.cols + x0, y * frame.cols + x0 + w);
   const d = toward(o.aim);
-  const ground = y0 + h - 1;
-  const cell = (s: Sample) => ({
-    col: x0 + 1 + (((s.x - o.start.x) * d.x + (s.y - o.start.y) * d.y) / SIDE_YARDS) * (w - 2),
-    row: ground - (s.z / SIDE_HEIGHT) * (h - 1),
-  });
-  for (let x = x0; x < x0 + w; x++) put(frame, x, ground, "_", scale(LOOKS[Surface.Fairway].color, 0.7));
+  const from = reliefAt(o.hole, o.start.x, o.start.y);
+  const yards = (col: number) => ((col - x0 - 1) / (w - 2)) * SIDE_YARDS;
+  /** The ground's height along the aim line, from the ball's ground. */
+  const riseAt = (s: number) => reliefAt(o.hole, o.start.x + d.x * s, o.start.y + d.y * s) - from;
+  const profile = Array.from({ length: w }, (_, k) => riseAt(yards(x0 + k)));
+  const low = Math.min(0, ...profile);
+  const span = SIDE_HEIGHT + Math.max(0, ...profile) - low;
+  const rowOf = (z: number) => y0 + h - 1 - ((z - low) / span) * (h - 1);
+  const ahead = (p: Point) => (p.x - o.start.x) * d.x + (p.y - o.start.y) * d.y;
+  /** A sample's cell; its height counts from the ground under it, so it is lifted by that ground's height. */
+  const cell = (s: Sample) => ({ col: x0 + 1 + (ahead(s) / SIDE_YARDS) * (w - 2), row: rowOf(s.z + reliefAt(o.hole, s.x, s.y) - from) });
+  const grass = scale(LOOKS[Surface.Fairway].color, 0.7);
+  for (let k = 0; k < w; k++) put(frame, x0 + k, Math.round(rowOf(profile[k])), "_", grass);
   for (const t of o.hole.trees) {
-    const ahead = (t.x - o.start.x) * d.x + (t.y - o.start.y) * d.y;
     const off = Math.abs((t.x - o.start.x) * d.y - (t.y - o.start.y) * d.x);
-    if (ahead < 1 || off > treeReach(t, t.height * 0.1) + 0.5 || underTree(t, o.start)) continue;
+    if (ahead(t) < 1 || off > treeReach(t, t.height * 0.1) + 0.5 || underTree(t, o.start)) continue;
     const base = cell({ ...t, z: 0 });
     const top = cell({ ...t, z: t.height });
     if (base.col >= x0 + w) continue;
-    for (let y = ground - 1; y >= Math.max(y0, Math.round(top.row)); y--) put(frame, base.col, y, y === Math.round(top.row) ? "^" : "A", scale(PINE, 1.5));
+    const mark = TREE_MARK[t.kind];
+    for (let y = Math.round(base.row) - 1; y >= Math.max(y0, Math.round(top.row)); y--) put(frame, base.col, y, y === Math.round(top.row) ? mark.top : mark.body, mark.color);
   }
   const trace = (samples: Sample[], upTo: number, c: Rgb) => {
     for (let k = 1; k <= upTo; k++) {
@@ -697,15 +1038,15 @@ export function drawSide(
     const plan = o.plan.samples;
     trace(plan, plan.length - 1, scale(AIM, 0.8));
     const end = cell(plan[plan.length - 1]);
-    if (o.plan.tree) put(frame, end.col, end.row, "x", AIM);
-    else put(frame, end.col, ground, "4", AIM);
+    put(frame, end.col, end.row, o.plan.tree ? "x" : "4", AIM);
   }
+  const ball = cell({ ...o.start, z: 0 });
   if (o.flight) {
     const last = Math.min(o.upTo, o.flight.length - 1);
     trace(o.flight, last, scale(WHITE, 0.6));
     const p = cell(o.flight[last]);
     if (p.col >= x0 && p.col < x0 + w) put(frame, p.col, Math.max(y0, p.row), "o", WHITE);
-  } else put(frame, x0 + 1, ground, "o", WHITE);
+  } else put(frame, ball.col, ball.row, "o", WHITE);
 }
 
 /** Distance boards down the left side of the range, every 50 yards. */
@@ -775,24 +1116,13 @@ export function text(grid: Grid, x: number, y: number, s: string, c: Rgb) {
 /** The hole seen from above. */
 export type MapView = { grid: Grid; toCell: (p: Point) => { col: number; row: number } };
 
-const MAP_CHARS: Record<SurfaceId, string> = {
-  [Surface.Trees]: "^",
-  [Surface.Rough]: '"',
-  [Surface.Fairway]: "=",
-  [Surface.Tee]: "#",
-  [Surface.Fringe]: "+",
-  [Surface.Green]: "@",
-  [Surface.Sand]: "%",
-  [Surface.Water]: "~",
-};
-
 /** The map never shows less than this many yards up and down, so a short putt still has some green around it. */
 const MAP_MIN_SPAN = 16;
 
 /** The quarter marks the map must fit: those short of the pin and the first one past it, so a chip's map stays on the green. */
 export function markPoints(hole: Hole, ball: Ball, aim: number, clubIndex: number): Point[] {
   const d = toward(aim);
-  const carries = quarterCarries(hole, ball, clubIndex);
+  const carries = quarterCarries(hole, ball, clubIndex, aim);
   const past = carries.findIndex((carry) => carry >= dist(ball, hole.pin));
   return carries.slice(0, past < 0 ? carries.length : past + 1).map((carry) => ({ x: ball.x + d.x * carry, y: ball.y + d.y * carry }));
 }
@@ -806,7 +1136,7 @@ const CHIP_RANGE = 60;
 
 /** The full map shows the green up close when `club` can reach it, so the player sees what the shot lands on, and the whole hole otherwise. */
 export function fullMapMode(hole: Hole, ball: Ball, club: number): MapMode {
-  return shotReach(hole, ball, club) >= dist(ball, hole.green) - Math.max(hole.green.rx, hole.green.ry) ? "green" : "hole";
+  return shotReach(hole, ball, club, heading(ball, hole.pin)) >= dist(ball, hole.green) - Math.max(hole.green.rx, hole.green.ry) ? "green" : "hole";
 }
 
 /** What the map must show: `fit` both ways, while `ahead` (the green and the hole just past the pin) only stretches it up and down. */
@@ -867,13 +1197,20 @@ export function renderMap(hole: Hole, cols: number, rows: number, from: Point, f
     const b = midF + (rows / 2 - row) * yards;
     return { x: r.x * a + f.x * b, y: r.y * a + f.y * b };
   };
-  const counts = new Uint8Array(8);
+  const counts = new Uint8Array(KINDS);
+  const terrain = TERRAIN_LOOKS[hole.course.terrain];
   const depth = hole.contour && looks.includes("shade") ? hole.contour : null;
   const lines = hole.contour !== null && looks.includes("lines");
   const arrows = hole.contour !== null && looks.includes("arrows");
   /** A world direction as cells on the map: columns right and rows down. */
   const onMap = (d: Point) => ({ dc: (d.x * r.x + d.y * r.y) / (CELL_ASPECT * yards), dr: -(d.x * f.x + d.y * f.y) / yards });
   const light = lightOf(hole.sky);
+  // Hills are lit from the map's top left, as on a printed map: slopes facing that way are brighter.
+  const glow = { x: (f.x - r.x) / Math.SQRT2, y: (f.y - r.y) / Math.SQRT2 };
+  const hillShade = (relief: Relief, p: Point) => {
+    const g = reliefGrade(relief, p.x, p.y);
+    return clamp((1 - g.x * glow.x - g.y * glow.y) / Math.hypot(g.x, g.y, 1), 0.45, 1.35);
+  };
   for (let row = 0; row < rows; row++) {
     for (let col = 0; col < cols; col++) {
       counts.fill(0);
@@ -889,8 +1226,8 @@ export function renderMap(hole: Hole, cols: number, rows: number, from: Point, f
         }
       }
       let surface: SurfaceId = Surface.Trees;
-      for (let s = 1; s < 8; s++) if (counts[s] > counts[surface]) surface = s as SurfaceId;
-      const c = LOOKS[surface].color;
+      for (let s = 1; s < KINDS; s++) if (counts[s] > counts[surface]) surface = s as SurfaceId;
+      const look = terrain[surface];
       const mid = toWorld(col + 0.5, row + 0.5);
       const green = onGreen(surface);
       const grade = green && (lines || arrows) ? slopeAt(hole, mid.x, mid.y) : null;
@@ -901,8 +1238,8 @@ export function renderMap(hole: Hole, cols: number, rows: number, from: Point, f
       } else if (grade && arrows && steep >= FLAT && row % 2 === 0 && (col + (row % 4 ? 1 : 0)) % 3 === 0) {
         grid.put(col, row, arrowFor({ x: -grade.x, y: -grade.y }, heading(from, hole.pin)), markColor(steep, light.tint));
       } else {
-        const shaded = depth && green ? depthShade(heightAt(hole, mid.x, mid.y), depth) : 1;
-        grid.put(col, row, MAP_CHARS[surface], surface === Surface.Trees ? scale(PINE, 0.9) : scale(c, 0.85 * shaded));
+        const shaded = (depth && green ? depthShade(heightAt(hole, mid.x, mid.y), depth) : 1) * (hole.relief ? hillShade(hole.relief, mid) : 1);
+        grid.put(col, row, look.map, scale(look.mapColor ?? scale(look.color, 0.85), shaded));
       }
     }
   }
@@ -913,9 +1250,9 @@ export function renderMap(hole: Hole, cols: number, rows: number, from: Point, f
   };
   // A tree standing out in the rough or the fairway is one a shot must play around, so it gets its own mark.
   for (const t of hole.trees) {
-    if (groundAt(hole, t.x, t.y).surface === Surface.Trees) continue;
+    if (groundAt(hole, t.x, t.y).surface === wildOf(hole)) continue;
     const cell = toCell(t);
-    if (grid.inside(Math.floor(cell.col), Math.floor(cell.row))) grid.put(Math.floor(cell.col), Math.floor(cell.row), "A", scale(PINE, 1.5));
+    if (grid.inside(Math.floor(cell.col), Math.floor(cell.row))) grid.put(Math.floor(cell.col), Math.floor(cell.row), TREE_MARK[t.kind].map, TREE_MARK[t.kind].color);
   }
   return { grid, toCell };
 }
