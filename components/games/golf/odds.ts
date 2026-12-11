@@ -31,6 +31,7 @@ export const SHAPE_ODDS = {
   sweeping: { par: 5, name: "Sweeping", weight: 25, bent: true },
   sharp5: { par: 5, name: "Sharp dogleg", weight: 20, bent: true },
   long5: { par: 5, name: "Long and straight", weight: 15, bent: false },
+  drivable: { par: 4, name: "Drivable par 4", weight: 1, bent: false },
 } as const satisfies Record<string, { par: Par; name: string; weight: number; bent: boolean }>;
 export type ShapeId = keyof typeof SHAPE_ODDS;
 export const SHAPES = Object.keys(SHAPE_ODDS) as ShapeId[];
@@ -53,6 +54,11 @@ export const FEATURES = [
   "river",
   "snake",
   "loneTree",
+  "redan",
+  "cape",
+  "alps",
+  "hogsBack",
+  "drivable",
 ] as const;
 export type Feature = (typeof FEATURES)[number];
 
@@ -71,6 +77,14 @@ type FeatureRow = {
   bent?: boolean;
   /** In the mountains it is a chasm: none on Gentle hills, and twice as likely on Chasms as on Big climbs. */
   chasm?: boolean;
+  /** The one shape it is built on; no other hole type uses that shape. */
+  shape?: ShapeId;
+  /** The green shape it always has. */
+  green?: GreenShape;
+  /** The climb it always has. */
+  climb?: Climb;
+  /** It needs the fairway level from side to side, so the mountains never give it terraces. */
+  noTerraces?: boolean;
 };
 
 /** Every feature, with its chances by par and where it can come up. A lake course's green is always an island, unless the feature gives it a way in. */
@@ -91,6 +105,30 @@ export const FEATURE_ODDS: Record<Feature, FeatureRow> = {
   river: { name: "River", about: "A river down one side of the hole, turning across the front of the green.", pars: { 4: 7, 5: 8 }, not: ["lakes", "mountains"], wholeFairway: true },
   snake: { name: "Winding creek", about: "A creek that crosses the fairway twice: once for the drive, once for the approach.", pars: { 4: 7, 5: 8 }, not: ["mountains"], wholeFairway: true },
   loneTree: { name: "Lone tree", about: "One big tree in the middle of the fairway, short of the green.", pars: { 4: 7, 5: 5 }, wholeFairway: true },
+  redan: {
+    name: "Redan",
+    about: "A par 3 whose green turns away at an angle behind a deep bunker, and falls away from the tee. The safe shot lands short on the open side and runs on.",
+    pars: { 3: 12 },
+    green: "tilted",
+  },
+  cape: { name: "Cape", about: "Water along the inside of the bend: carry as much of it as you dare, and the hole gets shorter.", pars: { 4: 10 }, not: ["mountains"], wholeFairway: true, bent: true },
+  alps: {
+    name: "Alps",
+    about: "A tall hill across the fairway hides the green, so the approach is blind, into a bowl.",
+    pars: { 4: 7, 5: 5 },
+    not: ["lakes"],
+    wholeFairway: true,
+    climb: "rolling",
+    green: "bowl",
+  },
+  hogsBack: { name: "Hog's back", about: "Where the drive lands, the fairway runs along a ridge that falls away on both sides.", pars: { 4: 7, 5: 6 }, not: ["lakes", "coastal"], wholeFairway: true, noTerraces: true },
+  drivable: {
+    name: "Drivable par 4",
+    about: "A short par 4 with a small, guarded green: go for it with the driver, or lay up to the wide fairway.",
+    pars: { 4: 9 },
+    wholeFairway: true,
+    shape: "drivable",
+  },
 };
 
 /** True when a course can have this feature on some par. */
@@ -110,8 +148,15 @@ export function featureWeight(f: Feature, par: Par, course: Course): number {
   return row.chasm && course.terrain === "mountains" ? weight * course.strength * 2 : weight;
 }
 
-/** The shapes a hole of this par and feature draws from: only the bent ones when the feature needs a bend. */
-export const shapesFor = (par: Par, f: Feature) => SHAPES.filter((s) => SHAPE_ODDS[s].par === par && (!FEATURE_ODDS[f].bent || SHAPE_ODDS[s].bent));
+/** Shapes that belong to one hole type. */
+const OWN_SHAPES = new Set(FEATURES.map((f) => FEATURE_ODDS[f].shape));
+
+/** The shapes a hole of this par and feature draws from: the feature's own shape, or the shared ones, only bent ones when the feature needs a bend. */
+export function shapesFor(par: Par, f: Feature): ShapeId[] {
+  const { shape, bent } = FEATURE_ODDS[f];
+  if (shape) return [shape];
+  return SHAPES.filter((s) => SHAPE_ODDS[s].par === par && !OWN_SHAPES.has(s) && (!bent || SHAPE_ODDS[s].bent));
+}
 
 /** Picks one of `items` by weight from a roll between 0 and 1. */
 export function byWeight<T>(items: readonly T[], weight: (item: T) => number, roll: number): T {
@@ -156,15 +201,23 @@ export const GROUND_ODDS: Record<Terrain, GroundRow> = {
 };
 export const GENTLE_HILLS: Partial<Record<Climb, number>> = { rolling: 2, downhill: 1 };
 
-/** The climbs a hole draws from, as weights: a chasm in the mountains rules out terraces. */
+/** The climbs a hole draws from, as weights: a hole type's own climb, else the course's, where a chasm or a hog's back in the mountains rules out terraces. */
 export function climbWeights(course: Course, f: Feature): Partial<Record<Climb, number>> {
+  const row = FEATURE_ODDS[f];
+  if (row.climb) return { [row.climb]: 1 };
   const mountains = course.terrain === "mountains";
   const weights = mountains && course.strength === 0 ? GENTLE_HILLS : GROUND_ODDS[course.terrain].climbs;
-  return mountains && FEATURE_ODDS[f].chasm ? { ...weights, terraced: 0 } : weights;
+  return mountains && (row.chasm || row.noTerraces) ? { ...weights, terraced: 0 } : weights;
 }
 
 /** How big a course's climbs are; in the mountains they grow with the course's strength. */
 export const climbSize = (course: Course) => GROUND_ODDS[course.terrain].size + (course.terrain === "mountains" ? 0.5 * course.strength : 0);
 
 /** How often each green shape comes up, as weights; every green has slopes to read. */
-export const GREEN_ODDS: Record<GreenShape, number> = { tilted: 30, double: 20, tiers: 15, ridge: 12, bowl: 12, crown: 11 };
+export const GREEN_ODDS: Record<GreenShape, number> = { tilted: 30, double: 20, tiers: 15, ridge: 12, bowl: 12, crown: 11, swale: 10 };
+
+/** The green shapes a hole type draws from, as weights: its own shape, else `GREEN_ODDS`. */
+export const greenWeights = (f: Feature): Partial<Record<GreenShape, number>> => {
+  const own = FEATURE_ODDS[f].green;
+  return own ? { [own]: 1 } : GREEN_ODDS;
+};
