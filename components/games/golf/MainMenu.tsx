@@ -21,10 +21,11 @@ const buttonSx = {
 const titleSx = { display: "block", fontSize: 17, fontWeight: 700, letterSpacing: "0.04em" } as const;
 const lineSx = { display: "block", fontSize: 12.5, mt: 0.25 } as const;
 
-/** The main menu's two buttons over the circling green: today's hole, and the month's course. */
-export default function MainMenu({ today, month, onToday, onMonthly }: { today: Hole; month: Month; onToday: () => void; onMonthly: () => void }) {
+/** The main menu's two buttons over the circling green: today's hole, and the month's course with how many holes of its round are played. */
+export default function MainMenu({ today, month, played, onToday, onMonthly }: { today: Hole; month: Month; played: number; onToday: () => void; onMonthly: () => void }) {
   const [y, m] = month.key.split("-").map(Number);
   const monthName = new Date(y!, m! - 1, 1).toLocaleDateString(undefined, { month: "long" });
+  const progress = played === 9 ? " · round done" : played ? ` · ${played} of 9 played` : "";
   const todayLine = `${TERRAIN_NAMES[today.course.terrain].name} · Par ${today.par} · ${today.length} yd · ${describeSky(today.sky).toLowerCase()}`;
   return (
     <Box sx={{ position: "absolute", left: 0, right: 0, bottom: "7%", display: "flex", flexDirection: "column", alignItems: "center", gap: 1.25 }}>
@@ -42,6 +43,7 @@ export default function MainMenu({ today, month, onToday, onMonthly }: { today: 
         </Box>
         <Box component="span" sx={{ ...lineSx, color: INK }}>
           {month.name} · {monthName}
+          {progress}
         </Box>
       </ButtonBase>
     </Box>

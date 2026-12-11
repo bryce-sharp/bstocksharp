@@ -113,6 +113,7 @@ import {
 import { drawClipboard, line, pageWidth, pageWords, ruled, scoreMark, wrap, type ClipHits, type Fill, type Ink, type Line, type Page, type Piece, type Rect } from "./clipboard";
 import { drawLogo } from "./logo";
 import { drawPencil, pencilAt, timeline, type PencilState, type Timeline } from "./pencil";
+import { loadRound, nextHole, playOn, practiced, roundStarted, saveRound, type MonthRound, type Standing } from "./round";
 import MainMenu from "./MainMenu";
 
 /** How far down the site header's tab hangs at the top of the screen, in pixels; buttons and the clipboard start below it. */
@@ -175,7 +176,12 @@ type Game = {
   dropUntil: number;
   /** The circle from the menu into the flyover, when it started from the menu. */
   lead: LeadIn | null;
+  /** The hole of this month's course this game plays, or null for any other hole. */
+  monthly: Monthly | null;
 };
+
+/** A hole of this month's course: its month (YYYY-MM), its number, and whether it counts in the official round, which saves every stroke and never starts a hole over, or is practice. */
+type Monthly = { month: string; n: number; official: boolean };
 
 function startBall(hole: Hole, mode: Mode): Ball {
   if (mode === "hole" || mode === "range") return { ...hole.tee, lie: Surface.Tee };
@@ -184,12 +190,27 @@ function startBall(hole: Hole, mode: Mode): Ball {
 }
 
 /** A new game; the day's hole opens with the flyover unless `intro` is false, or on the menu when `menu` is true. */
-function newGame(hole: Hole, mode: Mode, intro = mode === "hole", menu = false): Game {
+function newGame(hole: Hole, mode: Mode, intro = mode === "hole", menu = false, monthly: Monthly | null = null): Game {
   const ball = startBall(hole, mode);
   const club = suggestClub(hole, ball);
   const aim = suggestAim(hole, ball, club);
   const phase: Phase = menu ? "menu" : intro ? "intro" : "aim";
-  return { hole, mode, ball, strokes: 0, aim, club, phase, phaseAt: 0, power: 0, shot: null, note: "", message: "", history: [], notice: "", noticeUntil: 0, pure: false, last: null, dropUntil: 0, lead: null };
+  return { hole, mode, ball, strokes: 0, aim, club, phase, phaseAt: 0, power: 0, shot: null, note: "", message: "", history: [], notice: "", noticeUntil: 0, pure: false, last: null, dropUntil: 0, lead: null, monthly };
+}
+
+/** An official hole: from the tee after the flyover, or, for a hole left partway, straight back where the ball lies. */
+function officialGame(hole: Hole, monthly: Monthly, saved: MonthRound["playing"]): Game {
+  const g = newGame(hole, "hole", saved?.n !== monthly.n, false, monthly);
+  if (saved?.n !== monthly.n) return g;
+  const club = suggestClub(hole, saved.ball);
+  return { ...g, ball: saved.ball, strokes: saved.strokes, last: saved.last, club, aim: suggestAim(hole, saved.ball, club), notice: "Back where your ball lies", noticeUntil: performance.now() + 2 * NOTICE_MS };
+}
+
+/** Where an official hole stands once the ball in the air comes down, so it is saved the moment the ball is struck. */
+function standing(g: Game): Standing {
+  const shot = g.shot;
+  if (!shot || shot.holed) return { holed: !!shot?.holed, strokes: g.strokes, ball: g.ball, last: g.last };
+  return { holed: false, strokes: g.strokes + (shot.penalty === null ? 0 : 1), ball: { ...shot.rest, lie: shot.lie }, last: g.ball };
 }
 
 /** How far the flyover has come, from 0 to 1, and while it still circles in from the menu, the orbit angle. */
@@ -648,7 +669,8 @@ function writeHud(frame: Grid, g: Game, now: number, touch: boolean, title: stri
   const calm = !struck && g.note.startsWith("Pure");
   text(frame, after, rows - 1, prompt.slice(0, Math.max(0, cols - after - 1)), (g.phase === "flight" || g.phase === "result") && !calm ? WARN : HUD);
   if (g.phase === "result" || g.phase === "holed") {
-    banner(frame, Math.floor(rows * 0.45), g.phase === "holed" ? `${g.message.toUpperCase()}   R: PLAY AGAIN` : g.message.toUpperCase(), g.phase === "holed" ? GOOD : HUD);
+    const on = g.monthly?.official ? (now - g.phaseAt > PENCIL_AFTER_MS ? `   ${verb}: ${g.monthly.n === 9 ? "SEE YOUR ROUND" : "NEXT HOLE"}` : "") : "   R: PLAY AGAIN";
+    banner(frame, Math.floor(rows * 0.45), g.phase === "holed" ? `${g.message.toUpperCase()}${on}` : g.message.toUpperCase(), g.phase === "holed" ? GOOD : HUD);
   }
   if (g.phase === "intro") {
     const { t } = introAt(g, now);
@@ -682,6 +704,13 @@ function spoken(g: Game, read: Read, now: number, touch: boolean, title: string)
 const CLIP_PAGES = ["Scorecard", "This hole", "Settings", "How to play"] as const;
 const SETTINGS_PAGE = 2;
 const HOW_PAGE = 3;
+/** The clipboard Play Monthly opens over the menu: the month's course and round, then the same settings and help. */
+const HUB_PAGES = ["Monthly 9", "Settings", "How to play"] as const;
+/** The clipboard on the main menu, where no hole is being played: only the settings and the help. */
+const MENU_PAGES = ["Settings", "How to play"] as const;
+/** Which clipboard is open: the one for the hole being played, the month's hub over the menu, or the menu's own. */
+type ClipSet = "game" | "hub" | "menu";
+const PAGE_SETS: Record<ClipSet, readonly string[]> = { game: CLIP_PAGES, hub: HUB_PAGES, menu: MENU_PAGES };
 /** The lines that can be picked on the Settings page, in order. */
 const SETTING_PICKS = [
   { id: "sound", name: "Sound" },
@@ -689,10 +718,23 @@ const SETTING_PICKS = [
   { id: "how", name: "How to play" },
   { id: "menu", name: "Back to the menu" },
 ] as const;
-/** The clipboard while it is open: the page on top, and the picked line on the Settings page. */
-type Clip = { page: number; pick: number };
-/** What the clipboard shows besides the game: the hole's name, the date of the day's hole, the monthly hole, and the settings. */
-type ClipInfo = { title: string; date: string | null; month: { month: Month; hole: MonthHole } | null; sound: boolean; slopes: readonly PlayLook[] };
+/** What picking a line does: a setting, the official round, the round's next hole, playing a hole again, going back to the month's course, or practice on a hole. */
+type Act = (typeof SETTING_PICKS)[number]["id"] | "round" | "next" | "again" | "hub" | { practice: number };
+/** A clipboard page, with what each of its picks does (and its name for screen readers) and the keys for them on the bottom row, long and short. */
+type ClipPage = Page & { acts?: { act: Act; name: string }[]; keys?: { long: string; short: string } };
+/** The clipboard while it is open: the page on top, the picked line (-1 for none), which clipboard it is, and whether the official round's first press has been made. */
+type Clip = { page: number; pick: number; set: ClipSet; sure?: boolean };
+/** A hole of a month's course to play, and whether it counts in this month's official round. */
+type MonthPick = { month: Month; hole: MonthHole; official: boolean };
+/** What the clipboard shows besides the game: the hole's name, the date of the day's hole, the monthly hole, this month's course and round (its lengths worked out on first use), and the settings. */
+type ClipInfo = {
+  title: string;
+  date: string | null;
+  month: MonthPick | null;
+  round: { month: Month; saved: MonthRound; lengths: () => readonly number[] };
+  sound: boolean;
+  slopes: readonly PlayLook[];
+};
 
 /** A date key (YYYY-MM-DD, or YYYY-MM for a month) in words, such as "December 11, 2026" or "December 2026"; always in English, as the grid holds only plain characters. */
 function dateWords(key: string): string {
@@ -713,8 +755,27 @@ const ends = (a: string, b: string, width: number): Line[] =>
 
 const courseWords = (c: Course) => `${TERRAIN_NAMES[c.terrain].name}, ${(strengthChoices(c.terrain).find((s) => s.value === String(c.strength))?.label ?? "").toLowerCase()}`;
 
-/** The scorecard: the day's hole, or the month's nine with this hole shaded; a practice mode scores nothing. While the pencil writes, the score shows as far as it is written and the result waits. */
-function scorecardPage(g: Game, info: ClipInfo, width: number, pen: PencilState | null): Page {
+/** A score as a scorecard marks it, or `none` when there is no score. */
+const markOr = (strokes: number | null | undefined, par: number, none: string) => (strokes === null || strokes === undefined ? none : scoreMark(strokes, par));
+
+/** The bottom row's keys for a page with lines to pick. */
+const PICK_KEYS = { long: "UP, DOWN, ENTER: PICK A LINE", short: "ARROWS: PAGES, LINES" };
+
+/** A page with lines added at its foot, under a blank line, that play on or leave when picked. */
+function withExits(page: ClipPage, exits: { act: Act; text: string }[]): ClipPage {
+  if (!exits.length) return page;
+  const first = page.lines.length + 1;
+  return {
+    ...page,
+    lines: [...page.lines, [], ...exits.map((e) => line(`${e.text}  >`))],
+    picks: exits.map((_, i) => first + i),
+    acts: exits.map((e) => ({ act: e.act, name: sentence(e.text) })),
+    keys: PICK_KEYS,
+  };
+}
+
+/** The scorecard: the day's hole, practice on a monthly hole, or the month's nine with this hole shaded and the official scores so far; a practice mode scores nothing. While the pencil writes, the score shows as far as it is written, and the result and the lines that play on or leave wait. */
+function scorecardPage(g: Game, info: ClipInfo, width: number, pen: PencilState | null): ClipPage {
   const name = CLIP_PAGES[0];
   if (g.mode !== "hole") {
     const what = { range: "the range", chip: "chipping", putt: "putting" }[g.mode];
@@ -730,6 +791,9 @@ function scorecardPage(g: Game, info: ClipInfo, width: number, pen: PencilState 
   const waiting = holed && pen !== null && !pen.done;
   const so = waiting ? " " : result;
   const m = info.month;
+  // A holed hole outside the official round can be played again; a monthly hole goes back to the month's course, any other to the menu.
+  const again = holed && !g.monthly?.official ? [{ act: "again" as const, text: "PLAY IT AGAIN" }] : [];
+  const back = g.monthly ? { act: "hub" as const, text: "BACK TO THE MONTHLY 9" } : { act: "menu" as const, text: "BACK TO THE MENU" };
   if (!m) {
     const lines = [
       ...ends(info.title.toUpperCase(), info.date?.toUpperCase() ?? "", width),
@@ -742,13 +806,41 @@ function scorecardPage(g: Game, info: ClipInfo, width: number, pen: PencilState 
       [],
       ...wrap(so, width).map((s) => line(s, "pencil")),
     ];
-    return { name, lines, pen: { line: lines.findIndex((l) => l[0]?.text === "YOU"), at: 10 }, say: `Scorecard. ${info.title}${info.date ? `, ${info.date}` : ""}. ${courseWords(g.hole.course)}. Par ${g.hole.par}, ${g.hole.length} yards. ${result}` };
+    const say = `Scorecard. ${info.title}${info.date ? `, ${info.date}` : ""}. ${courseWords(g.hole.course)}. Par ${g.hole.par}, ${g.hole.length} yards. ${result}`;
+    return withExits({ name, lines, pen: { line: lines.findIndex((l) => l[0]?.text === "YOU"), at: 10 }, say }, waiting ? [] : [...again, back]);
+  }
+  if (g.monthly && !g.monthly.official) {
+    // Practice on a monthly hole: this try, where the pencil writes, above the best in practice and the score in the official round.
+    const n = g.monthly.n;
+    const best = info.round.saved.best[n - 1] ?? null;
+    const official = info.round.saved.scores[n - 1] ?? null;
+    const mine = (label: string, what: string, value: string, ink: Ink): Line => [{ at: 0, text: label, ink: "print" }, { at: 6, text: what, ink: "print" }, { at: 24, text: value, ink }];
+    const lines = [
+      ...ends(`${m.month.name.toUpperCase()}, HOLE ${n}`, "PRACTICE", width),
+      ruled(width),
+      ...wrap(`PAR ${g.hole.par}  .  ${g.hole.length} YARDS  .  ${FEATURE_ODDS[g.hole.feature].name.toUpperCase()}`, width).map((s) => line(s)),
+      [],
+      mine("YOU", "THIS TRY", you, ink),
+      mine("", "BEST PRACTICE", markOr(best, g.hole.par, "None yet"), best === null ? "note" : "pencil"),
+      mine("", "OFFICIAL", markOr(official, g.hole.par, "Not played yet"), official === null ? "note" : "pencil"),
+      ruled(width),
+      [],
+      ...wrap(so, width).map((s) => line(s, "pencil")),
+    ];
+    const say = `Scorecard. ${m.month.name}, hole ${n}, practice, not scored. Par ${g.hole.par}, ${g.hole.length} yards, ${FEATURE_ODDS[g.hole.feature].name.toLowerCase()}. Your best in practice: ${best ?? "none yet"}. Your official score: ${official ?? "not played yet"}. ${result}`;
+    return withExits({ name, lines, pen: { line: lines.findIndex((l) => l[1]?.text === "THIS TRY"), at: 24 }, say }, waiting ? [] : [...again, back]);
   }
   const holes = m.month.holes;
   const cur = m.hole.n - 1;
   const par = holes.reduce((sum, h) => sum + h.par, 0);
   const when = dateWords(m.month.key);
   const head = ends(m.month.name.toUpperCase(), when.toUpperCase(), width);
+  // The official round's other scores, in pencil; this hole's own comes from the game, so the card never shows it before the ball drops.
+  const scores = g.monthly?.official ? info.round.saved.scores : [];
+  const marks = holes.map((h, i) => (i === cur ? null : markOr(scores[i], h.par, "") || null));
+  const written = holed && !waiting;
+  const total = holes.reduce((sum, _, i) => sum + (i === cur ? 0 : (scores[i] ?? 0)), written ? g.strokes : 0);
+  const counted = written || marks.some(Boolean);
   let card: Line[];
   let shade: NonNullable<Page["shades"]>[number];
   let spot: Page["pen"];
@@ -762,7 +854,7 @@ function scorecardPage(g: Game, info: ClipInfo, width: number, pen: PencilState 
       ruled(width),
       row("PAR", holes.map((h, i) => cell(String(h.par), i, "print")), String(par)),
       ruled(width),
-      row("YOU", [cell(you, cur, ink)]),
+      row("YOU", marks.flatMap((s, i) => (i === cur ? [cell(you, cur, ink)] : s ? [cell(s, i, "pencil")] : [])), counted ? String(total) : ""),
     ];
     shade = { at: col(cur) + Math.min(0, Math.floor((5 - you.length) / 2)), line: head.length + 1, w: Math.max(5, you.length), h: card.length };
     spot = { at: col(cur) + Math.floor((5 - mark.length) / 2), line: head.length + 5 };
@@ -770,15 +862,85 @@ function scorecardPage(g: Game, info: ClipInfo, width: number, pen: PencilState 
     // A phone lists the holes down the page.
     card = [
       line("HOLE   PAR   YOU"),
-      ...holes.map((h, i): Line => [{ at: 1, text: String(h.n), ink: "print" }, { at: 8, text: String(h.par), ink: "print" }, ...(i === cur ? [{ at: 14, text: you, ink }] : [])]),
-      [{ at: 0, text: "TOT", ink: "print" }, { at: 7, text: String(par), ink: "print" }],
+      ...holes.map((h, i): Line => {
+        const s = i === cur ? you : marks[i];
+        return [{ at: 1, text: String(h.n), ink: "print" }, { at: 8, text: String(h.par), ink: "print" }, ...(s ? [{ at: 14, text: s, ink: i === cur ? ink : ("pencil" as const) }] : [])];
+      }),
+      [{ at: 0, text: "TOT", ink: "print" }, { at: 7, text: String(par), ink: "print" }, ...(counted ? [{ at: 14, text: String(total), ink: "print" as const }] : [])],
     ];
     shade = { at: 0, line: head.length + 2 + cur, w: Math.min(width, 18), h: 1 };
     spot = { at: 14, line: head.length + 2 + cur };
   }
+  // Once an official hole's score is written, the first line under it plays on to the next hole, or after the ninth shows the round.
+  const next = g.monthly?.official && written ? [{ act: "next" as const, text: m.hole.n === 9 ? "SEE YOUR ROUND" : `NEXT: HOLE ${m.hole.n + 1}, PAR ${holes[m.hole.n]!.par}` }] : [];
   const lines = [...head, ruled(width), ...card, ruled(width), [], ...wrap(waiting ? " " : `HOLE ${m.hole.n} OF 9: ${result}`, width).map((s) => line(s, "pencil"))];
-  const say = `Scorecard. ${m.month.name}, ${when}, hole ${m.hole.n} of 9. Pars: ${holes.map((h) => h.par).join(", ")}; par ${par} in all. This hole: ${result}`;
-  return { name, lines, shades: [shade], pen: spot, say };
+  const say = `Scorecard. ${m.month.name}, ${when}, hole ${m.hole.n} of 9. Pars: ${holes.map((h) => h.par).join(", ")}; par ${par} in all.${counted ? ` Your round so far: ${total}.` : ""} This hole: ${result}`;
+  return withExits({ name, lines, shades: [shade], pen: spot, say }, waiting ? [] : [...next, ...again, back]);
+}
+
+/** This month's course: the official round under its own heading, then every hole to practice, each with its par, length, type, official score and best practice score. */
+function hubPage(info: ClipInfo, width: number, touch: boolean, sure: boolean): ClipPage {
+  const { month, saved, lengths } = info.round;
+  const yards = lengths();
+  const holes = month.holes;
+  const scores = holes.map((_, i) => saved.scores[i] ?? null);
+  const bests = holes.map((_, i) => saved.best[i] ?? null);
+  const started = roundStarted(saved);
+  const next = saved.playing?.n ?? nextHole(saved);
+  const total = scores.reduce<number>((sum, s) => sum + (s ?? 0), 0);
+  const over = total - holes.reduce((sum, h, i) => sum + (scores[i] === null ? 0 : h.par), 0);
+  const versus = over === 0 ? "even par" : `${Math.abs(over)} ${over > 0 ? "over" : "under"} par`;
+  // Starting the round takes a second press, so a stray one never starts it; carrying on takes one.
+  const round =
+    next === null
+      ? null
+      : !started
+        ? sure
+          ? `${touch ? "TAP" : "PRESS"} AGAIN TO START YOUR ROUND`
+          : "PLAY YOUR OFFICIAL ROUND"
+        : saved.playing
+          ? `CONTINUE YOUR ROUND: HOLE ${next}, STROKE ${saved.playing.strokes + 1}`
+          : `CONTINUE YOUR ROUND AT HOLE ${next}`;
+  // A phone leaves out the hole type.
+  const typed = width >= 60;
+  const you = typed ? width - 18 : 18;
+  const best = you + 10;
+  const p = (at: number, text: string, ink: Ink = "print"): Piece => ({ at, text, ink });
+  const lines: Line[] = [...ends(month.name.toUpperCase(), dateWords(month.key).toUpperCase(), width), ruled(width)];
+  const picks: number[] = [];
+  const acts: NonNullable<ClipPage["acts"]> = [];
+  // Each part has its own heading, so it is clear which line counts and which do not.
+  lines.push(line(round ? "OFFICIAL ROUND: ONE TRY, NO RESTARTS" : `OFFICIAL ROUND: ${total}, ${versus.toUpperCase()}`, "green"));
+  if (round) {
+    picks.push(lines.length);
+    acts.push({ act: "round", name: sentence(round) });
+    lines.push(line(`${round}  >`));
+  }
+  lines.push([], line("PRACTICE: PICK ANY HOLE, NOT SCORED", "green"), [p(0, "HOLE"), p(6, "PAR"), p(11, "YARDS"), ...(typed ? [p(18, "TYPE")] : []), p(you, "OFFICIAL"), p(best, "BEST")], ruled(width));
+  holes.forEach((h, i) => {
+    const s = scores[i]!;
+    const b = bests[i]!;
+    picks.push(lines.length);
+    acts.push({ act: { practice: h.n }, name: `Practice hole ${h.n}` });
+    lines.push([
+      p(0, String(h.n).padStart(2)),
+      p(7, String(h.par)),
+      p(11, String(yards[i]).padStart(5)),
+      ...(typed ? [p(18, FEATURE_ODDS[h.feature].name)] : []),
+      s === null ? p(you, "_", "rule") : p(you, scoreMark(s, h.par), "pencil"),
+      b === null ? p(best, "-", "rule") : p(best, scoreMark(b, h.par), "pencil"),
+      p(width - 1, ">"),
+    ]);
+  });
+  const par = holes.reduce((sum, h) => sum + h.par, 0);
+  const length = yards.reduce((sum, y) => sum + y, 0);
+  lines.push(ruled(width), [p(0, "TOT"), p(6, String(par).padStart(3)), p(11, String(length).padStart(5)), ...(scores.some((s) => s !== null) ? [p(you, String(total), "pencil")] : [])], []);
+  const note = "OFFICIAL is your score in the round; BEST is your best in practice. Leave the round any time and it waits where your ball lies.";
+  lines.push(...wrap(note, width).map((s) => line(s, "note")));
+  const each = holes.map((h, i) => `Hole ${h.n}, par ${h.par}, ${yards[i]} yards, ${FEATURE_ODDS[h.feature].name.toLowerCase()}${scores[i] === null ? "" : `, official ${scores[i]}`}${bests[i] === null ? "" : `, best in practice ${bests[i]}`}.`);
+  const official = round ? `Official round: one try, no restarts. ${sentence(round)}` : `Official round: ${total}, ${versus}`;
+  const say = `${HUB_PAGES[0]}. ${month.name}, ${dateWords(month.key)}. ${official}. Practice: pick any hole, not scored. ${each.join(" ")} ${note}`;
+  return { name: HUB_PAGES[0], lines, picks, acts, say, keys: PICK_KEYS };
 }
 
 /** This hole: its type and what it is about, the course, the layout, the green, the sky, the wind and what the weather does to the ground. */
@@ -805,7 +967,8 @@ function holePage(g: Game, info: ClipInfo, width: number): Page {
   return { name, lines };
 }
 
-function settingsPage(info: ClipInfo, width: number, touch: boolean): Page {
+/** The settings; over the menu there is no way back to the menu to offer. */
+function settingsPage(info: ClipInfo, width: number, touch: boolean, onMenu: boolean): ClipPage {
   const now = slopeWords(info.slopes);
   const all = SLOPE_STEPS.map((step) => `${slopeWords(step) === now ? "(*)" : "( )"} ${slopeWords(step)}`).join("  ");
   const [sound, slopes, how, menu] = SETTING_PICKS.map((p) => p.name.toUpperCase());
@@ -820,11 +983,17 @@ function settingsPage(info: ClipInfo, width: number, touch: boolean): Page {
     [],
     line(`${how}  >`),
     [],
-    line(`${menu}  >`),
-    [],
+    ...(onMenu ? [] : [line(`${menu}  >`), []]),
     ...wrap(touch ? "Tap a line to change it." : "Up and down pick a line; Enter or space changes it. V and G change the sound and the slopes during play too.", width).map((s) => line(s, "note")),
   ];
-  return { name: CLIP_PAGES[SETTINGS_PAGE], lines, picks: [0, soundRows.length + 1, links, links + 2], say: `Settings. Sound: ${info.sound ? "on" : "off"}. Green slopes: ${now}. How to play. Back to the menu.` };
+  return {
+    name: CLIP_PAGES[SETTINGS_PAGE],
+    lines,
+    picks: [0, soundRows.length + 1, links, ...(onMenu ? [] : [links + 2])],
+    acts: SETTING_PICKS.filter((p) => !onMenu || p.id !== "menu").map((p) => ({ act: p.id, name: p.name })),
+    keys: { long: "UP, DOWN, ENTER: CHANGE A SETTING", short: "ARROWS: PAGES, SETTINGS" },
+    say: `Settings. Sound: ${info.sound ? "on" : "off"}. Green slopes: ${now}. How to play.${onMenu ? "" : " Back to the menu."}`,
+  };
 }
 
 function howPage(width: number, touch: boolean): Page {
@@ -842,31 +1011,43 @@ function howPage(width: number, touch: boolean): Page {
   return { name: CLIP_PAGES[HOW_PAGE], lines };
 }
 
-const clipPages = (g: Game, info: ClipInfo, width: number, touch: boolean, pen: PencilState | null): Page[] => [
+const clipPages = (g: Game, info: ClipInfo, width: number, touch: boolean, pen: PencilState | null): ClipPage[] => [
   scorecardPage(g, info, width, pen),
   holePage(g, info, width),
-  settingsPage(info, width, touch),
+  settingsPage(info, width, touch, false),
   howPage(width, touch),
 ];
 
-/** The keys or taps the open clipboard takes, for the bottom row; once the ball is holed, R plays again. */
-function clipHint(clip: Clip, cols: number, touch: boolean, holed: boolean): string {
+const hubPages = (info: ClipInfo, width: number, touch: boolean, sure: boolean): ClipPage[] => [hubPage(info, width, touch, sure), settingsPage(info, width, touch, true), howPage(width, touch)];
+
+const menuPages = (info: ClipInfo, width: number, touch: boolean): ClipPage[] => [settingsPage(info, width, touch, true), howPage(width, touch)];
+
+/** The keys or taps the open clipboard takes, for the bottom row; once the ball is holed outside the official round, R plays again. */
+function clipHint(page: ClipPage, cols: number, touch: boolean, again: boolean): string {
+  if (touch && page.acts?.length) return firstFit(cols - 2, ["TAP A LINE WITH A > TO PICK IT, SWIPE TO TURN THE PAGE, TAP OUTSIDE TO CLOSE", "TAP A > LINE, SWIPE TO TURN, TAP OUTSIDE TO CLOSE"]);
   if (touch) return firstFit(cols - 2, ["SWIPE OR TAP A PAGE NAME TO TURN THE PAGE, TAP OUTSIDE THE BOARD TO CLOSE", "SWIPE TO TURN, TAP OUTSIDE TO CLOSE"]);
-  const again = holed ? "R: PLAY AGAIN   " : "";
-  const short = holed ? ["C: CLOSE   R: PLAY AGAIN"] : [];
-  return clip.page === SETTINGS_PAGE
-    ? firstFit(cols - 2, [`C: CLOSE   ${again}LEFT, RIGHT: TURN THE PAGE   UP, DOWN, ENTER: CHANGE A SETTING`, `C: CLOSE   ${again}ARROWS: PAGES, SETTINGS`, ...short])
-    : firstFit(cols - 2, [`C: CLOSE   ${again}LEFT, RIGHT: TURN THE PAGE`, `C: CLOSE   ${again}ARROWS: PAGES`, ...short]);
+  const r = again ? "R: PLAY AGAIN   " : "";
+  const keys = page.keys;
+  return firstFit(cols - 2, [`C: CLOSE   ${r}LEFT, RIGHT: TURN THE PAGE${keys ? `   ${keys.long}` : ""}`, `C: CLOSE   ${r}${keys?.short ?? "ARROWS: PAGES"}`, ...(again ? ["C: CLOSE   R: PLAY AGAIN"] : [])]);
 }
 
-/** What a screen reader hears while the clipboard is open: the page, the picked setting, and how to move around. */
-function clipSpoken(pages: Page[], clip: Clip, touch: boolean): string {
-  const settings = clip.page === SETTINGS_PAGE;
-  const picked = settings ? ` Picked: ${SETTING_PICKS[clip.pick]!.name}.` : "";
+/** What a screen reader hears while the clipboard is open: the page, the picked line, and how to move around. */
+function clipSpoken(pages: ClipPage[], clip: Clip, touch: boolean): string {
+  const page = pages[clip.page]!;
+  const acts = page.acts ?? [];
+  const picked = acts[clip.pick] ? ` Picked: ${acts[clip.pick]!.name}.` : "";
   const keys = touch
     ? "Swipe left or up for the next page, and right or down to go back. Tap outside the board to close."
-    : `Left and right arrows turn the pages${settings ? ", up and down pick a setting, and Enter changes it" : ""}. Escape closes.`;
-  return `Clipboard, page ${clip.page + 1} of ${pages.length}. ${pageWords(pages[clip.page]!)}${picked} ${keys}`;
+    : `Left and right arrows turn the pages${acts.length ? ", up and down pick a line, and Enter picks it" : ""}. Escape closes.`;
+  return `Clipboard, page ${clip.page + 1} of ${pages.length}. ${pageWords(page)}${picked} ${keys}`;
+}
+
+/** What a point on the canvas hits on the clipboard as it was last drawn: a page name, a line to pick, the folded corner, or the board. */
+function clipHit(at: ClipHits & { cellW: number; cellH: number }, px: number, py: number) {
+  const x = Math.floor(px / at.cellW);
+  const y = Math.floor(py / at.cellH);
+  const inside = (b: Rect) => x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h;
+  return { page: at.pages.find((p) => inside(p.box))?.page ?? null, pick: at.picks.find((p) => inside(p.box))?.pick ?? null, back: at.back.some(inside), board: inside(at.board) };
 }
 
 /** Space or Enter on a focused button, which the page's own key handler leaves alone. */
@@ -929,14 +1110,14 @@ function startSeed(): string {
   return new URLSearchParams(window.location.search).get("seed") ?? todayKey();
 }
 
-/** A hole of a monthly course from the URL (`month=YYYY-MM&hole=1` to `9`, from the first month on), or null for the day's hole. */
-function startMonthHole(): { month: Month; hole: MonthHole } | null {
+/** A hole of a monthly course from the URL (`month=YYYY-MM&hole=1` to `9`, from the first month on), played as practice, or null for the day's hole. */
+function startMonthHole(): MonthPick | null {
   const query = new URLSearchParams(window.location.search);
   const key = query.get("month") ?? "";
   const n = Number(query.get("hole"));
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(key) || key < FIRST_MONTH_KEY || !Number.isInteger(n) || n < 1 || n > 9) return null;
   const month = monthPlan(key);
-  return { month, hole: month.holes[n - 1]! };
+  return { month, hole: month.holes[n - 1]!, official: false };
 }
 
 /** The plain page opens on the menu; a link to a seed, a month's hole, a course, a hole type or a practice mode goes straight to it. */
@@ -1018,6 +1199,10 @@ export default function GolfMockup() {
   const [monthPick, setMonthPick] = React.useState(startMonthHole);
   const [menu, setMenu] = React.useState(startMenu);
   const thisMonth = React.useMemo(() => monthPlan(todayKey().slice(0, 7)), []);
+  const [round, setRound] = React.useState(() => loadRound(thisMonth.key));
+  /** The lengths of this month's holes, built the first time the hub needs them, since building nine holes takes a moment. */
+  const lengths = React.useRef<readonly number[] | null>(null);
+  const monthLengths = React.useCallback(() => (lengths.current ??= thisMonth.holes.map((h) => monthHole(thisMonth, h).length)), [thisMonth]);
   const [mode, setMode] = React.useState<Mode>(startMode);
   const [panelOpen, setPanelOpen] = React.useState(false);
   const [fullMap, setFullMap] = React.useState(false);
@@ -1039,13 +1224,30 @@ export default function GolfMockup() {
   const game = React.useRef<Game | null>(null);
   const [clip, setClip] = React.useState<Clip | null>(null);
   /** Where the clipboard was last drawn, and the size of a cell, so a tap can find what it hit. */
-  const clipAt = React.useRef<(ClipHits & { cellW: number; cellH: number }) | null>(null);
+  const clipAt = React.useRef<(ClipHits & { cellW: number; cellH: number; page: number; acts: NonNullable<ClipPage["acts"]> }) | null>(null);
   /** Where a press on the open clipboard started, so lifting it can tell a tap from a swipe. */
   const pressAt = React.useRef<{ x: number; y: number } | null>(null);
   /** What the intro and screen readers call the hole being played. */
   const title = monthPick ? `${monthPick.month.name}, hole ${monthPick.hole.n}` : "The hole of the day";
-  const info: ClipInfo = { title, date: !monthPick && seed === todayKey() ? dateWords(seed) : null, month: monthPick, sound: soundOn, slopes };
-  const live = React.useRef({ fullMap, slopes, clip, info });
+  const info: ClipInfo = {
+    title,
+    date: !monthPick && seed === todayKey() ? dateWords(seed) : null,
+    month: monthPick,
+    round: { month: thisMonth, saved: round, lengths: monthLengths },
+    sound: soundOn,
+    slopes,
+  };
+  const live = React.useRef({ fullMap, slopes, clip, info, round });
+  /** Puts a monthly hole on record: the official round the moment each ball is struck or dropped, so leaving mid-hole, even mid-flight, resumes where it lies; practice only a best holed score. */
+  const keepRound = React.useCallback((g: Game) => {
+    const m = g.monthly;
+    const saved = live.current.round;
+    const record = !m ? saved : m.official ? playOn(saved, m.n, standing(g)) : g.phase === "holed" ? practiced(saved, m.n, g.strokes) : saved;
+    if (!m || record === saved) return;
+    live.current.round = record;
+    saveRound(m.month, record);
+    setRound(record);
+  }, []);
   const wrapRef = React.useRef<HTMLDivElement>(null);
   const statusRef = React.useRef<HTMLDivElement>(null);
   const toolsRef = React.useRef<HTMLDivElement>(null);
@@ -1061,7 +1263,7 @@ export default function GolfMockup() {
   );
 
   React.useEffect(() => {
-    live.current = { fullMap, slopes, clip, info };
+    live.current = { fullMap, slopes, clip, info, round };
   });
 
   React.useEffect(() => {
@@ -1104,16 +1306,19 @@ export default function GolfMockup() {
   }, [soundOn]);
 
   React.useEffect(() => {
-    // Another time or weather keeps the round going; another course, or opening or leaving the menu, starts it again.
+    // Another time or weather keeps the round going; another course, opening or leaving the menu, or going between the official round and practice starts it again.
     const g = game.current;
+    const monthly = monthPick && mode === "hole" && monthPick.month.key === thisMonth.key ? { month: thisMonth.key, n: monthPick.hole.n, official: monthPick.official } : null;
     const sameGround = g && g.hole.course.terrain === hole.course.terrain && g.hole.course.strength === hole.course.strength && g.hole.feature === hole.feature;
-    if (g && sameGround && g.mode === mode && g.hole.seed === hole.seed && (g.phase === "menu") === menu) g.hole = hole;
-    else game.current = newGame(hole, mode, mode === "hole", menu);
-  }, [hole, mode, menu]);
+    const sameRound = g?.monthly?.n === monthly?.n && g?.monthly?.official === monthly?.official;
+    if (g && sameGround && sameRound && g.mode === mode && g.hole.seed === hole.seed && (g.phase === "menu") === menu) g.hole = hole;
+    else game.current = monthly?.official ? officialGame(hole, monthly, live.current.round.playing) : newGame(hole, mode, mode === "hole", menu, monthly);
+  }, [hole, mode, menu, monthPick, thisMonth]);
 
   React.useEffect(() => {
     const query = new URLSearchParams({
-      ...(monthPick ? { month: monthPick.month.key, hole: String(monthPick.hole.n) } : seed !== todayKey() && { seed }),
+      // The official round stays out of the address, so a reload goes back through the hub and never into practice on it.
+      ...(monthPick ? !monthPick.official && { month: monthPick.month.key, hole: String(monthPick.hole.n) } : seed !== todayKey() && { seed }),
       ...(mode !== "hole" && { mode }),
       ...skyPick,
       ...(green && { green }),
@@ -1160,13 +1365,15 @@ export default function GolfMockup() {
     observer.observe(wrap);
 
     /** Draws the open clipboard over the frame, with its keys on the bottom row; returns its colors and the cell where the pencil writes. */
-    const overClip = (f: Grid, scr: Screen, clip: Clip | null, pages: Page[] | null, holed: boolean): { fills: Fill[]; pen: { x: number; y: number } | null } => {
+    const overClip = (f: Grid, scr: Screen, clip: Clip | null, pages: ClipPage[] | null, again: boolean): { fills: Fill[]; pen: { x: number; y: number } | null } => {
       clipAt.current = null;
-      if (!clip || !pages) return { fills: [], pen: null };
-      const drawn = drawClipboard(f, Math.ceil(HEADER_TAB / scr.cellH), scr.rows - hudRows(scr.cols), pages, clip.page, clip.page === SETTINGS_PAGE ? clip.pick : null);
-      clipAt.current = { ...drawn.hits, cellW: scr.cellW, cellH: scr.cellH };
+      const page = clip && pages?.[clip.page];
+      if (!clip || !pages || !page) return { fills: [], pen: null };
+      const acts = page.acts ?? [];
+      const drawn = drawClipboard(f, Math.ceil(HEADER_TAB / scr.cellH), scr.rows - hudRows(scr.cols), pages, clip.page, acts.length ? clip.pick : null);
+      clipAt.current = { ...drawn.hits, cellW: scr.cellW, cellH: scr.cellH, page: clip.page, acts };
       f.ch.fill(SPACE, (scr.rows - 1) * scr.cols);
-      text(f, 1, scr.rows - 1, clipHint(clip, scr.cols, touch, holed), HUD);
+      text(f, 1, scr.rows - 1, clipHint(page, scr.cols, touch, again), HUD);
       return drawn;
     };
 
@@ -1180,6 +1387,8 @@ export default function GolfMockup() {
       last = now;
       const before = g.phase;
       tick(g, now);
+      // The clock can swing a ball that runs out of accuracy, and a practice ball drops in the hole here.
+      keepRound(g);
       const { fullMap: full, slopes: looks, clip, info } = live.current;
       // The map's tap area and the slopes button stay hidden until the first frame, out of the opening flyover, and under the clipboard.
       if (toolsRef.current) toolsRef.current.style.visibility = g.phase === "intro" || g.phase === "menu" || clip ? "hidden" : "visible";
@@ -1199,10 +1408,11 @@ export default function GolfMockup() {
       if (writer?.g === g && !writer.opened && now - g.phaseAt > PENCIL_AFTER_MS) {
         writer.opened = true;
         if (picks.current) playPick(picks.current, "ui", "click");
-        setClip({ page: 0, pick: 0 });
+        setClip({ page: 0, pick: 0, set: "game" });
       }
       const pen = writer?.g === g ? pencilAt(writer.tl, now - writer.start) : null;
-      const pages = clip ? clipPages(g, info, pageWidth(screen.cols), touch, pen) : null;
+      const width = pageWidth(screen.cols);
+      const pages = !clip ? null : clip.set === "hub" ? hubPages(info, width, touch, !!clip.sure) : clip.set === "menu" ? menuPages(info, width, touch) : clipPages(g, info, width, touch, pen);
       const said = clip && pages ? clipSpoken(pages, clip, touch) : spoken(g, putting ? read.words : null, now, touch, info.title);
       if (said && statusRef.current && statusRef.current.textContent !== said) statusRef.current.textContent = said;
       const { cols, rows } = screen;
@@ -1269,7 +1479,7 @@ export default function GolfMockup() {
       const dial = dialBox(screen.cellH);
       drawWindDial(frame, dial, g, full ? heading(mapFrom, g.hole.pin) : g.aim);
       writeHud(frame, g, now, touch, info.title);
-      const onClip = overClip(frame, screen, clip, pages, g.phase === "holed");
+      const onClip = overClip(frame, screen, clip, pages, g.phase === "holed" && !g.monthly?.official);
       draw(ctx, screen, frame, [box, ...(side && !putting ? [side] : []), dial], onClip.fills, buckets);
       if (pen && !pen.gone && onClip.pen) drawPencil(ctx, { x: onClip.pen.x + pen.at.x, y: onClip.pen.y + pen.at.y - 0.8 * pen.lift }, screen.cellW, screen.cellH);
     });
@@ -1277,7 +1487,7 @@ export default function GolfMockup() {
       cancelAnimationFrame(raf);
       observer.disconnect();
     };
-  }, [touch]);
+  }, [keepRound, touch]);
 
   const sound = React.useCallback((id: string, c: string) => picks.current && playPick(picks.current, id, c), []);
   const turning = React.useRef({ dir: 0, since: 0 });
@@ -1331,20 +1541,37 @@ export default function GolfMockup() {
     if (game.current) playFromMenu(game.current, performance.now());
     setMenu(false);
   }, []);
-  // Until the monthly clipboard is built, Play Monthly opens the month's first hole.
-  const playMonthly = React.useCallback(() => {
-    setMenu(false);
-    setCoursePick(null);
-    setFeaturePick(null);
-    setMonthPick({ month: thisMonth, hole: thisMonth.holes[0]! });
-  }, [thisMonth]);
+  /** Plays hole `n` of this month's course, in the official round or as practice, with the month's own course and sky. */
+  const playMonth = React.useCallback(
+    (n: number, official: boolean) => {
+      setClip(null);
+      setMenu(false);
+      setMode("hole");
+      setCoursePick(null);
+      setFeaturePick(null);
+      setGreen(null);
+      setSkyPick({});
+      setMonthPick({ month: thisMonth, hole: thisMonth.holes[n - 1]!, official });
+    },
+    [thisMonth],
+  );
   const restart = React.useCallback(() => {
+    const g = game.current;
+    // The official round never starts a hole over.
+    if (g?.monthly?.official) {
+      g.notice = "No restarts in your official round";
+      g.noticeUntil = performance.now() + NOTICE_MS;
+      return;
+    }
+    setClip(null);
     setMenu(false);
-    game.current = newGame(hole, mode, false);
+    game.current = newGame(hole, mode, false, false, g?.monthly ?? null);
   }, [hole, mode]);
   const replayIntro = React.useCallback(() => {
+    const g = game.current;
+    if (g?.monthly?.official) return;
     setMenu(false);
-    if (mode === "hole") game.current = newGame(hole, mode, true);
+    if (mode === "hole") game.current = newGame(hole, mode, true, false, g?.monthly ?? null);
     else setMode("hole");
   }, [hole, mode]);
   const backToMenu = React.useCallback(() => {
@@ -1358,15 +1585,27 @@ export default function GolfMockup() {
     setMode("hole");
     setMenu(true);
   }, []);
-  // The clipboard opens between swings, never during one, so it never cuts a swing short.
+  /** Opens this month's course on the clipboard over the menu. */
+  const openHub = React.useCallback(() => {
+    backToMenu();
+    setClip({ page: 0, pick: -1, set: "hub" });
+  }, [backToMenu]);
+  /** After an official hole: the round's next hole, or once all nine are holed, the month's course with the round's score. */
+  const playNext = React.useCallback(() => {
+    const n = nextHole(live.current.round);
+    if (n === null) openHub();
+    else playMonth(n, true);
+  }, [openHub, playMonth]);
+  // The clipboard opens between swings, never during one, so it never cuts a swing short; on the menu it opens the menu's own pages, on Settings when the page asked for is not one of them.
   const openClip = React.useCallback(
-    (page: number) => {
+    (name: (typeof CLIP_PAGES)[number]) => {
       const g = game.current;
       if (!g || g.phase === "intro" || g.phase === "power" || g.phase === "accuracy") return;
       sound("ui", "click");
-      setClip({ page, pick: 0 });
+      const set = menu ? "menu" : "game";
+      setClip({ page: Math.max(0, PAGE_SETS[set].indexOf(name)), pick: -1, set });
     },
-    [sound],
+    [menu, sound],
   );
   const closeClip = React.useCallback(() => {
     sound("ui", "click");
@@ -1374,33 +1613,49 @@ export default function GolfMockup() {
   }, [sound]);
   const turnTo = React.useCallback(
     (page: number) => {
-      if (!clip || page < 0 || page >= CLIP_PAGES.length || page === clip.page) return;
+      if (!clip || page < 0 || page >= PAGE_SETS[clip.set].length || page === clip.page) return;
       sound("ui", "click");
-      setClip({ page, pick: 0 });
+      setClip({ page, pick: -1, set: clip.set });
     },
     [clip, sound],
   );
   const pickBy = React.useCallback(
     (dir: 1 | -1) => {
-      if (clip?.page !== SETTINGS_PAGE) return;
-      const pick = clamp(clip.pick + dir, 0, SETTING_PICKS.length - 1);
+      const count = clipAt.current?.acts.length ?? 0;
+      if (!clip || !count) return;
+      const pick = clamp(clip.pick + dir, 0, count - 1);
       if (pick === clip.pick) return;
       sound("aim", "step");
-      setClip({ ...clip, pick });
+      // Moving off the official round's line takes back its first press.
+      setClip({ page: clip.page, pick, set: clip.set });
     },
     [clip, sound],
   );
+  /** Acts on a picked line of the page on top, as it was last drawn. */
   const choose = React.useCallback(
     (pick: number) => {
-      const id = SETTING_PICKS[pick]?.id;
+      const at = clipAt.current;
+      const act = clip && at?.page === clip.page ? at.acts[pick]?.act : undefined;
+      if (!clip || act === undefined) return;
       sound("ui", "click");
-      if (id === "sound") setSoundOn((v) => !v);
-      if (id === "slopes") setSlopes(nextSlopes(slopes));
-      if (id === "how") setClip({ page: HOW_PAGE, pick: 0 });
-      else if (id === "menu") backToMenu();
-      else setClip({ page: SETTINGS_PAGE, pick });
+      if (typeof act === "object") playMonth(act.practice, false);
+      else if (act === "next") playNext();
+      else if (act === "again") restart();
+      else if (act === "hub") openHub();
+      else if (act === "round") {
+        const saved = live.current.round;
+        const n = saved.playing?.n ?? nextHole(saved);
+        if (n !== null && (clip.sure || roundStarted(saved))) playMonth(n, true);
+        else setClip({ ...clip, pick, sure: true });
+      } else {
+        if (act === "sound") setSoundOn((v) => !v);
+        if (act === "slopes") setSlopes(nextSlopes(slopes));
+        if (act === "how") setClip({ page: PAGE_SETS[clip.set].indexOf(CLIP_PAGES[HOW_PAGE]), pick: -1, set: clip.set });
+        else if (act === "menu") backToMenu();
+        else setClip({ ...clip, pick });
+      }
     },
-    [backToMenu, slopes, sound],
+    [backToMenu, clip, openHub, playMonth, playNext, restart, slopes, sound],
   );
   /** A press on the open clipboard: a swipe left or up turns to the next page and right or down goes back; a tap acts on what it hits, or closes outside the board. */
   const pressClip = React.useCallback(
@@ -1410,26 +1665,38 @@ export default function GolfMockup() {
       const dx = to.x - from.x;
       const dy = to.y - from.y;
       if (Math.max(Math.abs(dx), Math.abs(dy)) >= SWIPE) return turnTo(clip.page + ((Math.abs(dx) > Math.abs(dy) ? dx : dy) < 0 ? 1 : -1));
-      const x = Math.floor(from.x / at.cellW);
-      const y = Math.floor(from.y / at.cellH);
-      const inside = (b: Rect) => x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h;
-      const page = at.pages.find((p) => inside(p.box));
-      const pick = at.picks.find((p) => inside(p.box));
-      if (page) turnTo(page.page);
-      else if (pick) choose(pick.pick);
-      else if (at.back.some(inside)) turnTo(clip.page - 1);
-      else if (!inside(at.board)) closeClip();
+      const hit = clipHit(at, from.x, from.y);
+      if (hit.page !== null) turnTo(hit.page);
+      else if (hit.pick !== null) choose(hit.pick);
+      else if (hit.back) turnTo(clip.page - 1);
+      else if (!hit.board) closeClip();
     },
     [choose, clip, closeClip, turnTo],
   );
+  /** A mouse over the open clipboard picks the line under it, and shows a hand over anything a click acts on. */
+  const hoverClip = React.useCallback(
+    (px: number, py: number, mouse: boolean, el: HTMLElement) => {
+      const at = clipAt.current;
+      const hit = clip && at && mouse ? clipHit(at, px, py) : null;
+      el.style.cursor = hit && (hit.pick !== null || hit.page !== null || hit.back) ? "pointer" : "";
+      if (clip && hit && hit.pick !== null && hit.pick !== clip.pick) setClip({ page: clip.page, pick: hit.pick, set: clip.set });
+    },
+    [clip],
+  );
   // The event's own time stamp, so a busy frame on a big screen never makes a press count late.
-  const swingNow = React.useCallback((at: number) => {
-    const g = game.current;
-    if (!g) return;
-    const before = g.phase;
-    press(g, at);
-    if (picks.current) hear(g, before, at, picks.current, ears.current);
-  }, []);
+  const swingNow = React.useCallback(
+    (at: number) => {
+      const g = game.current;
+      if (!g) return;
+      // A holed official hole plays on to the next once the pencil has had its moment.
+      if (g.phase === "holed" && g.monthly?.official) return void (at - g.phaseAt > PENCIL_AFTER_MS && playNext());
+      const before = g.phase;
+      press(g, at);
+      keepRound(g);
+      if (picks.current) hear(g, before, at, picks.current, ears.current);
+    },
+    [keepRound, playNext],
+  );
 
   const dropNow = React.useCallback((at: number, tap: boolean) => {
     const g = game.current;
@@ -1440,13 +1707,15 @@ export default function GolfMockup() {
       g.notice = "No clear drop here, play it out";
       g.noticeUntil = at + 2 * NOTICE_MS;
       g.dropUntil = 0;
-    } else if (at < g.dropUntil) dropUnplayable(g, drop, at);
-    else {
+    } else if (at < g.dropUntil) {
+      dropUnplayable(g, drop, at);
+      keepRound(g);
+    } else {
       g.notice = `${tap ? "Tap" : "Press U"} again to declare it unplayable, plus one stroke`;
       g.noticeUntil = g.dropUntil = at + 2 * NOTICE_MS;
     }
     sound("ui", "click");
-  }, [sound]);
+  }, [keepRound, sound]);
 
   React.useEffect(() => {
     const left = (e: KeyboardEvent) => aimBy(-1, e.shiftKey, e.timeStamp, e.repeat);
@@ -1478,14 +1747,14 @@ export default function GolfMockup() {
       h: () => setPanelOpen((v) => !v),
       i: replayIntro,
       u: (e) => dropNow(e.timeStamp, false),
-      c: () => openClip(0),
-      C: () => openClip(0),
-      Tab: () => openClip(0),
+      c: () => openClip("Scorecard"),
+      C: () => openClip("Scorecard"),
+      Tab: () => openClip("Scorecard"),
     };
     // While the clipboard is open, the arrows turn its pages and pick settings, and nothing reaches the swing.
     const back = () => clip && turnTo(clip.page - 1);
     const next = () => clip && turnTo(clip.page + 1);
-    const choosePicked = () => clip?.page === SETTINGS_PAGE && choose(clip.pick);
+    const choosePicked = () => clip && choose(clip.pick);
     const clipKeys: Record<string, (e: KeyboardEvent) => void> = {
       ArrowLeft: back,
       a: back,
@@ -1506,11 +1775,8 @@ export default function GolfMockup() {
       C: closeClip,
       Tab: closeClip,
       v: () => setSoundOn((v) => !v),
-      // A new round closes the clipboard first, so R still plays again from the scorecard once the ball drops.
-      r: () => {
-        setClip(null);
-        restart();
-      },
+      // R plays again from the scorecard once the ball drops, and closes it; a new hole or today's closes it first.
+      r: restart,
       n: () => {
         setClip(null);
         newHole();
@@ -1564,6 +1830,7 @@ export default function GolfMockup() {
             e.currentTarget.setPointerCapture(e.pointerId);
             pressAt.current = { x: e.nativeEvent.offsetX, y: e.nativeEvent.offsetY };
           }}
+          onPointerMove={(e) => hoverClip(e.nativeEvent.offsetX, e.nativeEvent.offsetY, e.pointerType === "mouse", e.currentTarget)}
           onPointerUp={(e) => {
             const from = pressAt.current;
             pressAt.current = null;
@@ -1577,12 +1844,12 @@ export default function GolfMockup() {
         <Box ref={statusRef} aria-live="polite" sx={visuallyHidden} />
         {menu && !clip ? (
           <>
-            <MainMenu today={hole} month={thisMonth} onToday={playToday} onMonthly={playMonthly} />
+            <MainMenu today={hole} month={thisMonth} played={round.scores.filter((s) => s !== null).length} onToday={playToday} onMonthly={openHub} />
             <Stack direction="row" spacing={1} sx={{ position: "absolute", right: 8, top: HEADER_TAB }}>
-              <IconButton aria-label="How to play" onClick={() => openClip(HOW_PAGE)} sx={{ color: INK, bgcolor: "rgba(5,8,11,0.6)" }}>
+              <IconButton aria-label="How to play" onClick={() => openClip("How to play")} sx={{ color: INK, bgcolor: "rgba(5,8,11,0.6)" }}>
                 <HelpOutlineIcon fontSize="small" />
               </IconButton>
-              <IconButton aria-label="Settings" onClick={() => openClip(SETTINGS_PAGE)} sx={{ color: INK, bgcolor: "rgba(5,8,11,0.6)" }}>
+              <IconButton aria-label="Settings" onClick={() => openClip("Settings")} sx={{ color: INK, bgcolor: "rgba(5,8,11,0.6)" }}>
                 <SettingsOutlinedIcon fontSize="small" />
               </IconButton>
             </Stack>
@@ -1593,7 +1860,7 @@ export default function GolfMockup() {
             <IconButton
               aria-label="Open the clipboard: scorecard, this hole, settings and how to play"
               {...keepFocus}
-              onClick={() => openClip(0)}
+              onClick={() => openClip("Scorecard")}
               sx={{ position: "absolute", left: 50, top: HEADER_TAB, color: MUTED, bgcolor: "rgba(5,8,11,0.6)", pointerEvents: "auto" }}
             >
               <AssignmentOutlinedIcon fontSize="small" />
