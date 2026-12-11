@@ -799,20 +799,22 @@ function settingsPage(info: ClipInfo, width: number, touch: boolean): Page {
   const now = slopeWords(info.slopes);
   const all = SLOPE_STEPS.map((step) => `${slopeWords(step) === now ? "(*)" : "( )"} ${slopeWords(step)}`).join("  ");
   const [sound, slopes, how, menu] = SETTING_PICKS.map((p) => p.name.toUpperCase());
-  // A phone shows only the slope setting in use, wrapped under itself; each setting is picked by its first line.
+  // A phone shows only the slope setting in use, wrapped under itself; each setting is picked by its first line, with a blank line under it for a finger.
   const soundRows = field(sound!, info.sound ? "[x] on" : "[ ] off", width, "pencil", 14);
   const slopeRows = field(slopes!, all.length <= width - 14 ? all : `(*) ${now}`, width, "pencil", 14);
-  const links = soundRows.length + slopeRows.length + 1;
+  const links = soundRows.length + slopeRows.length + 2;
   const lines: Line[] = [
     ...soundRows,
+    [],
     ...slopeRows,
     [],
     line(`${how}  >`),
+    [],
     line(`${menu}  >`),
     [],
     ...wrap(touch ? "Tap a line to change it." : "Up and down pick a line; Enter or space changes it. V and G change the sound and the slopes during play too.", width).map((s) => line(s, "note")),
   ];
-  return { name: CLIP_PAGES[SETTINGS_PAGE], lines, picks: [0, soundRows.length, links, links + 1], say: `Settings. Sound: ${info.sound ? "on" : "off"}. Green slopes: ${now}. How to play. Back to the menu.` };
+  return { name: CLIP_PAGES[SETTINGS_PAGE], lines, picks: [0, soundRows.length + 1, links, links + 2], say: `Settings. Sound: ${info.sound ? "on" : "off"}. Green slopes: ${now}. How to play. Back to the menu.` };
 }
 
 function howPage(width: number, touch: boolean): Page {
@@ -1316,6 +1318,10 @@ export default function GolfMockup() {
   const backToMenu = React.useCallback(() => {
     setClip(null);
     setMonthPick(null);
+    setCoursePick(null);
+    setFeaturePick(null);
+    setGreen(null);
+    setSkyPick({});
     setSeed(todayKey());
     setMode("hole");
     setMenu(true);
@@ -1609,14 +1615,17 @@ export default function GolfMockup() {
             ) : null}
           </Box>
         ) : null}
-        <IconButton
-          aria-label="Mockup settings"
-          onClick={() => setPanelOpen((v) => !v)}
-          sx={{ position: "absolute", left: 6, top: HEADER_TAB, color: MUTED, bgcolor: "rgba(5,8,11,0.6)" }}
-        >
-          <TuneIcon fontSize="small" />
-        </IconButton>
-        {panelOpen ? (
+        {/* The mockup panel steps aside while the clipboard is open, so it never covers the board or changes the game behind it. */}
+        {clip ? null : (
+          <IconButton
+            aria-label="Mockup settings"
+            onClick={() => setPanelOpen((v) => !v)}
+            sx={{ position: "absolute", left: 6, top: HEADER_TAB, color: MUTED, bgcolor: "rgba(5,8,11,0.6)" }}
+          >
+            <TuneIcon fontSize="small" />
+          </IconButton>
+        )}
+        {panelOpen && !clip ? (
           <Paper
             elevation={8}
             sx={{

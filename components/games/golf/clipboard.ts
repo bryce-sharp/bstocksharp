@@ -131,23 +131,34 @@ export function drawClipboard(frame: Grid, top: number, bottom: number, pages: r
 
   const page = pages[at]!;
   const width = paper.w - 6;
-  const first = paper.y + 5;
+  // A paper too short for its longest page drops the page number and the gap under the title.
+  const tight = most + 8 > paperH;
+  const first = paper.y + (tight ? 4 : 5);
   text(frame, left, paper.y + 3, page.name.toUpperCase(), INKS.print);
-  const room = paper.h - 8;
-  for (const s of page.shades ?? []) fills.push({ x: left + s.at, y: first + s.line, w: s.w, h: Math.min(s.h, room - s.line), color: SHADE });
-  page.lines.slice(0, room).forEach((ln, i) => {
+  const room = paper.h - (tight ? 5 : 8);
+  // The lines in view slide down with the picked line, so every pick can be reached.
+  const picked = pick === null ? undefined : page.picks?.[pick];
+  const from = picked === undefined ? 0 : Math.max(0, picked - room + 2);
+  for (const s of page.shades ?? []) {
+    const y0 = Math.max(s.line, from);
+    const y1 = Math.min(s.line + s.h, from + room);
+    if (y1 > y0) fills.push({ x: left + s.at, y: first + y0 - from, w: s.w, h: y1 - y0, color: SHADE });
+  }
+  page.lines.slice(from, from + room).forEach((ln, i) => {
     const y = first + i;
-    const k = page.picks?.indexOf(i) ?? -1;
+    const k = page.picks?.indexOf(from + i) ?? -1;
     if (k >= 0) {
       if (k === pick) {
         fills.push({ x: paper.x + 1, y, w: paper.w - 2, h: 1, color: SHADE });
         text(frame, left - 2, y, ">", INKS.pencil);
       }
-      hits.picks.push({ pick: k, box: { x: paper.x, y, w: paper.w, h: 1 } });
+      // A pick's tap area runs down to the next pick, so a finger need not land on one row.
+      const next = page.picks?.[k + 1] ?? from + i + 2;
+      hits.picks.push({ pick: k, box: { x: paper.x, y, w: paper.w, h: Math.max(1, Math.min(next, from + room) - from - i) } });
     }
     for (const piece of ln) text(frame, left + piece.at, y, piece.text.slice(0, Math.max(0, width - piece.at)), INKS[piece.ink]);
   });
-  text(frame, left, paper.y + paper.h - 2, `PAGE ${at + 1} OF ${pages.length}`, INKS.note);
+  if (!tight) text(frame, left, paper.y + paper.h - 2, `PAGE ${at + 1} OF ${pages.length}`, INKS.note);
   return { fills, hits };
 }
 
