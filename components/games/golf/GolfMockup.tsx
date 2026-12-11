@@ -111,6 +111,7 @@ import {
 } from "./view";
 import { MARKS_KEY, drawClipboard, line, pageWidth, pageWords, ruled, scoreMark, wrap, type ClipHits, type Fill, type Ink, type Line, type Page, type Piece, type Rect } from "./clipboard";
 import { drawLogo } from "./logo";
+import { drawPencil, pencilAt, timeline, type PencilState, type Timeline } from "./pencil";
 import MainMenu from "./MainMenu";
 
 /** How far down the site header's tab hangs at the top of the screen, in pixels; buttons and the clipboard start below it. */
@@ -120,6 +121,8 @@ const SWIPE = 40;
 /** Frames a second; the meter runs faster so the cursor on screen trails the real one by less. */
 const MAX_FPS = 30;
 const METER_FPS = 60;
+/** How long after the ball drops the clipboard opens on the scorecard for the pencil to write the score. */
+const PENCIL_AFTER_MS = 1500;
 const RESULT_MS = 1700;
 const NOTICE_MS = 1800;
 /** Rows of text under the picture; a narrow screen gives the swing meter a row of its own and puts the prompt under it. */
@@ -709,16 +712,22 @@ const ends = (a: string, b: string, width: number): Line[] =>
 
 const courseWords = (c: Course) => `${TERRAIN_NAMES[c.terrain].name}, ${(strengthChoices(c.terrain).find((s) => s.value === String(c.strength))?.label ?? "").toLowerCase()}`;
 
-/** The scorecard: the day's hole, or the month's nine with this hole shaded; a practice mode scores nothing. */
-function scorecardPage(g: Game, info: ClipInfo, width: number): Page {
+/** The scorecard: the day's hole, or the month's nine with this hole shaded; a practice mode scores nothing. While the pencil writes, the score shows as far as it is written and the result waits. */
+function scorecardPage(g: Game, info: ClipInfo, width: number, pen: PencilState | null): Page {
   const name = CLIP_PAGES[0];
   if (g.mode !== "hole") {
     const what = { range: "the range", chip: "chipping", putt: "putting" }[g.mode];
     return { name, lines: [line(`PRACTICE: ${what.toUpperCase()}`), ruled(width), line("Nothing is scored in practice."), [], ...field("BALLS HIT", String(g.strokes), width, "pencil")] };
   }
   const holed = g.phase === "holed";
-  const you = holed ? scoreMark(g.strokes, g.hole.par) : "_";
-  const so = holed ? `${g.message}.` : g.strokes ? `${g.strokes} ${g.strokes === 1 ? "stroke" : "strokes"} so far.` : "Not started yet.";
+  const mark = scoreMark(g.strokes, g.hole.par);
+  const inked = holed ? (pen?.ink ?? mark) : "";
+  const you = inked.trim() ? inked : "_";
+  const ink: Ink = you === "_" ? "rule" : "pencil";
+  const result = holed ? `${g.message}.` : g.strokes ? `${g.strokes} ${g.strokes === 1 ? "stroke" : "strokes"} so far.` : "Not started yet.";
+  // The result waits on a blank line until the pencil has written the score.
+  const waiting = holed && pen !== null && !pen.done;
+  const so = waiting ? " " : result;
   const marks = wrap(MARKS_KEY, width).map((s) => line(s, "note"));
   const m = info.month;
   if (!m) {
@@ -728,14 +737,15 @@ function scorecardPage(g: Game, info: ClipInfo, width: number): Page {
       ...field("COURSE", courseWords(g.hole.course), width),
       ...field("PAR", String(g.hole.par), width),
       ...field("YARDS", String(g.hole.length), width),
-      ...field("YOU", you, width, holed ? "pencil" : "rule"),
+      ...field("YOU", you, width, ink),
       ruled(width),
       [],
       ...wrap(so, width).map((s) => line(s, "pencil")),
       [],
       ...marks,
     ];
-    return { name, lines, say: `Scorecard. ${info.title}${info.date ? `, ${info.date}` : ""}. ${courseWords(g.hole.course)}. Par ${g.hole.par}, ${g.hole.length} yards. ${so}` };
+    const spot = holed ? { line: lines.findIndex((l) => l[0]?.text === "YOU"), at: 10 } : undefined;
+    return { name, lines, pen: spot, say: `Scorecard. ${info.title}${info.date ? `, ${info.date}` : ""}. ${courseWords(g.hole.course)}. Par ${g.hole.par}, ${g.hole.length} yards. ${result}` };
   }
   const holes = m.month.holes;
   const cur = m.hole.n - 1;
@@ -744,6 +754,7 @@ function scorecardPage(g: Game, info: ClipInfo, width: number): Page {
   const head = ends(m.month.name.toUpperCase(), when.toUpperCase(), width);
   let card: Line[];
   let shade: NonNullable<Page["shades"]>[number];
+  let spot: Page["pen"];
   if (width >= 65) {
     // Nine columns across, as on a paper card.
     const col = (i: number) => 7 + i * 6;
@@ -754,21 +765,23 @@ function scorecardPage(g: Game, info: ClipInfo, width: number): Page {
       ruled(width),
       row("PAR", holes.map((h, i) => cell(String(h.par), i, "print")), String(par)),
       ruled(width),
-      row("YOU", [cell(you, cur, holed ? "pencil" : "rule")]),
+      row("YOU", [cell(you, cur, ink)]),
     ];
     shade = { at: col(cur), line: head.length + 1, w: 5, h: card.length };
+    spot = { at: col(cur) + Math.floor((5 - mark.length) / 2), line: head.length + 5 };
   } else {
     // A phone lists the holes down the page.
     card = [
       line("HOLE   PAR   YOU"),
-      ...holes.map((h, i): Line => [{ at: 1, text: String(h.n), ink: "print" }, { at: 8, text: String(h.par), ink: "print" }, ...(i === cur ? [{ at: 14, text: you, ink: holed ? ("pencil" as const) : ("rule" as const) }] : [])]),
+      ...holes.map((h, i): Line => [{ at: 1, text: String(h.n), ink: "print" }, { at: 8, text: String(h.par), ink: "print" }, ...(i === cur ? [{ at: 14, text: you, ink }] : [])]),
       [{ at: 0, text: "TOT", ink: "print" }, { at: 7, text: String(par), ink: "print" }],
     ];
     shade = { at: 0, line: head.length + 2 + cur, w: Math.min(width, 18), h: 1 };
+    spot = { at: 14, line: head.length + 2 + cur };
   }
-  const lines = [...head, ruled(width), ...card, ruled(width), [], ...wrap(`HOLE ${m.hole.n} OF 9: ${so}`, width).map((s) => line(s, "pencil")), [], ...marks];
-  const say = `Scorecard. ${m.month.name}, ${when}, hole ${m.hole.n} of 9. Pars: ${holes.map((h) => h.par).join(", ")}; par ${par} in all. This hole: ${so}`;
-  return { name, lines, shades: [shade], say };
+  const lines = [...head, ruled(width), ...card, ruled(width), [], ...wrap(waiting ? " " : `HOLE ${m.hole.n} OF 9: ${result}`, width).map((s) => line(s, "pencil")), [], ...marks];
+  const say = `Scorecard. ${m.month.name}, ${when}, hole ${m.hole.n} of 9. Pars: ${holes.map((h) => h.par).join(", ")}; par ${par} in all. This hole: ${result}`;
+  return { name, lines, shades: [shade], pen: holed ? spot : undefined, say };
 }
 
 /** This hole: its type and what it is about, the course, the layout, the green, the sky, the wind and what the weather does to the ground. */
@@ -832,7 +845,12 @@ function howPage(width: number, touch: boolean): Page {
   return { name: CLIP_PAGES[HOW_PAGE], lines };
 }
 
-const clipPages = (g: Game, info: ClipInfo, width: number, touch: boolean): Page[] => [scorecardPage(g, info, width), holePage(g, info, width), settingsPage(info, width, touch), howPage(width, touch)];
+const clipPages = (g: Game, info: ClipInfo, width: number, touch: boolean, pen: PencilState | null): Page[] => [
+  scorecardPage(g, info, width, pen),
+  holePage(g, info, width),
+  settingsPage(info, width, touch),
+  howPage(width, touch),
+];
 
 /** The keys or taps the open clipboard takes, for the bottom row. */
 function clipHint(clip: Clip, cols: number, touch: boolean): string {
@@ -1118,6 +1136,8 @@ export default function GolfMockup() {
     let builtMap: BuiltMap | null = null;
     // A green read rolls a putt, so it is kept until the ball or the hole changes.
     let read: { hole: Hole; at: string; words: Read } | null = null;
+    // The pencil writing a holed score, for the game it belongs to.
+    let writer: { g: Game; tl: Timeline; start: number } | null = null;
     const buckets = new Map<number, number[]>();
 
     const resize = () => {
@@ -1140,22 +1160,23 @@ export default function GolfMockup() {
     const observer = new ResizeObserver(resize);
     observer.observe(wrap);
 
-    /** Draws the open clipboard over the frame, with its keys on the bottom row, and returns its colors. */
-    const overClip = (f: Grid, scr: Screen, clip: Clip | null, pages: Page[] | null): Fill[] => {
+    /** Draws the open clipboard over the frame, with its keys on the bottom row; returns its colors and the cell where the pencil writes. */
+    const overClip = (f: Grid, scr: Screen, clip: Clip | null, pages: Page[] | null): { fills: Fill[]; pen: { x: number; y: number } | null } => {
       clipAt.current = null;
-      if (!clip || !pages) return [];
+      if (!clip || !pages) return { fills: [], pen: null };
       const drawn = drawClipboard(f, Math.ceil(HEADER_TAB / scr.cellH), scr.rows - hudRows(scr.cols), pages, clip.page, clip.page === SETTINGS_PAGE ? clip.pick : null);
       clipAt.current = { ...drawn.hits, cellW: scr.cellW, cellH: scr.cellH };
       f.ch.fill(SPACE, (scr.rows - 1) * scr.cols);
       text(f, 1, scr.rows - 1, clipHint(clip, scr.cols, touch), HUD);
-      return drawn.fills;
+      return drawn;
     };
 
     let last = 0;
     let raf = requestAnimationFrame(function loop(now) {
       raf = requestAnimationFrame(loop);
       const g = game.current;
-      const fps = g?.phase === "power" || g?.phase === "accuracy" ? METER_FPS : MAX_FPS;
+      const gliding = writer !== null && writer.g === g && now - writer.start < writer.tl.total;
+      const fps = g?.phase === "power" || g?.phase === "accuracy" || gliding ? METER_FPS : MAX_FPS;
       if (!screen || !frame || !g || now - last < 1000 / fps - 2) return;
       last = now;
       const before = g.phase;
@@ -1174,7 +1195,14 @@ export default function GolfMockup() {
         const r = g.hole.contour && g.ball.lie === Surface.Green ? readGreen(g.hole, g.ball) : null;
         read = { hole: g.hole, at: ballAt, words: r && readWords(r) };
       }
-      const pages = clip ? clipPages(g, info, pageWidth(screen.cols), touch) : null;
+      // After the ball drops, the clipboard opens on the scorecard and the pencil writes the score.
+      if (g.phase === "holed" && g.mode === "hole" && writer?.g !== g && now - g.phaseAt > PENCIL_AFTER_MS) {
+        writer = { g, tl: timeline(scoreMark(g.strokes, g.hole.par)), start: now + 250 };
+        if (picks.current) playPick(picks.current, "ui", "click");
+        setClip({ page: 0, pick: 0 });
+      }
+      const pen = writer?.g === g ? pencilAt(writer.tl, now - writer.start) : null;
+      const pages = clip ? clipPages(g, info, pageWidth(screen.cols), touch, pen) : null;
       const said = clip && pages ? clipSpoken(pages, clip, touch) : spoken(g, putting ? read.words : null, now, touch, info.title);
       if (said && statusRef.current && statusRef.current.textContent !== said) statusRef.current.textContent = said;
       const { cols, rows } = screen;
@@ -1201,7 +1229,7 @@ export default function GolfMockup() {
         drawFlag(frame, cam, g.hole, now / 1000);
         if (g.phase === "menu") drawLogo(frame, Math.max(1, Math.floor(rows * 0.08)), "A NEW HOLE EVERY DAY. A NEW COURSE EVERY MONTH.", GOOD, HUD);
         else writeHud(frame, g, now, touch, info.title);
-        draw(ctx, screen, frame, [], overClip(frame, screen, clip, pages), buckets);
+        draw(ctx, screen, frame, [], overClip(frame, screen, clip, pages).fills, buckets);
         return;
       }
       const showAim = g.phase === "aim" || g.phase === "power" || g.phase === "accuracy";
@@ -1239,7 +1267,9 @@ export default function GolfMockup() {
       const dial = full ? null : dialBox(screen.cellH);
       if (dial) drawWindDial(frame, dial, g);
       writeHud(frame, g, now, touch, info.title);
-      draw(ctx, screen, frame, [box, ...(side && !putting ? [side] : []), ...(dial ? [dial] : [])], overClip(frame, screen, clip, pages), buckets);
+      const onClip = overClip(frame, screen, clip, pages);
+      draw(ctx, screen, frame, [box, ...(side && !putting ? [side] : []), ...(dial ? [dial] : [])], onClip.fills, buckets);
+      if (pen && !pen.gone && onClip.pen) drawPencil(ctx, { x: onClip.pen.x + pen.at.x, y: onClip.pen.y + pen.at.y - 0.8 * pen.lift }, screen.cellW, screen.cellH);
     });
     return () => {
       cancelAnimationFrame(raf);

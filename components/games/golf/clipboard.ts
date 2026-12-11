@@ -13,8 +13,8 @@ export type Ink = "print" | "pencil" | "green" | "note" | "rule";
 /** A piece of a line, starting `at` columns in from the page's text edge. */
 export type Piece = { at: number; text: string; ink: Ink };
 export type Line = Piece[];
-/** A page: its lines, which of them can be picked (in order), boxes to shade (`line` counts from the first line), and words for screen readers. */
-export type Page = { name: string; lines: Line[]; picks?: number[]; shades?: { at: number; line: number; w: number; h: number }[]; say?: string };
+/** A page: its lines, which of them can be picked (in order), boxes to shade (`line` counts from the first line), where the pencil writes, and words for screen readers. */
+export type Page = { name: string; lines: Line[]; picks?: number[]; shades?: { at: number; line: number; w: number; h: number }[]; pen?: { at: number; line: number }; say?: string };
 
 /** Where things were drawn, for taps: the board, each page sticking out below the top one, each line that can be picked, and what turns back a page. */
 export type ClipHits = { board: Rect; pages: { page: number; box: Rect }[]; picks: { pick: number; box: Rect }[]; back: Rect[] };
@@ -80,8 +80,15 @@ const clear = (frame: Grid, box: Rect) => {
   for (let y = Math.max(0, box.y); y < Math.min(frame.rows, box.y + box.h); y++) frame.ch.fill(SPACE, y * frame.cols + box.x, y * frame.cols + box.x + box.w);
 };
 
-/** Draws the clipboard between rows `top` and `bottom` with page `at` on top and the later pages sticking out below; returns its colors and where things are. */
-export function drawClipboard(frame: Grid, top: number, bottom: number, pages: readonly Page[], at: number, pick: number | null): { fills: Fill[]; hits: ClipHits } {
+/** Draws the clipboard between rows `top` and `bottom` with page `at` on top and the later pages sticking out below; returns its colors, where things are, and the cell where the pencil writes if it is in view. */
+export function drawClipboard(
+  frame: Grid,
+  top: number,
+  bottom: number,
+  pages: readonly Page[],
+  at: number,
+  pick: number | null,
+): { fills: Fill[]; hits: ClipHits; pen: { x: number; y: number } | null } {
   const W = boardWidth(frame.cols);
   const below = pages.length - 1;
   const most = Math.max(...pages.map((p) => p.lines.length));
@@ -159,7 +166,8 @@ export function drawClipboard(frame: Grid, top: number, bottom: number, pages: r
     for (const piece of ln) text(frame, left + piece.at, y, piece.text.slice(0, Math.max(0, width - piece.at)), INKS[piece.ink]);
   });
   if (!tight) text(frame, left, paper.y + paper.h - 2, `PAGE ${at + 1} OF ${pages.length}`, INKS.note);
-  return { fills, hits };
+  const pen = page.pen && page.pen.line >= from && page.pen.line < from + room ? { x: left + page.pen.at, y: first + page.pen.line - from } : null;
+  return { fills, hits, pen };
 }
 
 /** What a screen reader hears for a page: its own words, or its lines in order without ruled lines or drawn symbols. */
