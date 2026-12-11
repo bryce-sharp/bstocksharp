@@ -67,7 +67,6 @@ export function scoreMark(strokes: number, par: number): string {
   if (d >= 2) return `[[${strokes}]]`;
   return String(strokes);
 }
-export const MARKS_KEY = "(3) under par   ((2)) 2 under   [5] over par   [[6]] 2 over";
 
 /** A steady grain pattern, so the wood never shimmers from frame to frame. */
 const grain = (x: number, y: number) => {
