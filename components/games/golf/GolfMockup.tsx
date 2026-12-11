@@ -8,6 +8,7 @@ import IconButton from "@mui/material/IconButton";
 import Paper from "@mui/material/Paper";
 import Stack from "@mui/material/Stack";
 import Typography from "@mui/material/Typography";
+import AssignmentOutlinedIcon from "@mui/icons-material/AssignmentOutlined";
 import ChevronLeftIcon from "@mui/icons-material/ChevronLeft";
 import ChevronRightIcon from "@mui/icons-material/ChevronRight";
 import CloseIcon from "@mui/icons-material/Close";
@@ -15,7 +16,9 @@ import CloseFullscreenIcon from "@mui/icons-material/CloseFullscreen";
 import ExpandLessIcon from "@mui/icons-material/ExpandLess";
 import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import GradientIcon from "@mui/icons-material/Gradient";
+import HelpOutlineIcon from "@mui/icons-material/HelpOutlined";
 import OpenInFullIcon from "@mui/icons-material/OpenInFull";
+import SettingsOutlinedIcon from "@mui/icons-material/SettingsOutlined";
 import SouthEastIcon from "@mui/icons-material/SouthEast";
 import TerrainOutlinedIcon from "@mui/icons-material/TerrainOutlined";
 import TuneIcon from "@mui/icons-material/Tune";
@@ -24,7 +27,7 @@ import { useFloatingHeader } from "@/components/shared/SlidingHeader";
 import { visuallyHidden } from "@/components/shared/visuallyHidden";
 import { todayKey } from "@/components/games/daily";
 import { FONT_STACK, arrowCell, drawCells } from "@/components/misc/winter/canvas";
-import { Grid, clamp, type Rgb } from "@/components/misc/winter/paint";
+import { Grid, SPACE, clamp, type Rgb } from "@/components/misc/winter/paint";
 import { audio, audioRunning, holdAudio } from "@/components/games/audio";
 import {
   GREEN_NAMES,
@@ -106,9 +109,14 @@ import {
   type MapView,
   type View,
 } from "./view";
+import { MARKS_KEY, drawClipboard, line, pageWidth, pageWords, ruled, scoreMark, wrap, type ClipHits, type Fill, type Ink, type Line, type Page, type Piece, type Rect } from "./clipboard";
 import { drawLogo } from "./logo";
 import MainMenu from "./MainMenu";
 
+/** How far down the site header's tab hangs at the top of the screen, in pixels; buttons and the clipboard start below it. */
+const HEADER_TAB = 22;
+/** How far a finger moves, in pixels, before a press on the clipboard is a swipe rather than a tap. */
+const SWIPE = 40;
 /** Frames a second; the meter runs faster so the cursor on screen trails the real one by less. */
 const MAX_FPS = 30;
 const METER_FPS = 60;
@@ -666,6 +674,182 @@ function spoken(g: Game, read: Read, now: number, touch: boolean, title: string)
   return `Stroke ${g.strokes + 1}, ${where}, wind ${wind} miles an hour. ${CLUBS[g.club].name}, a full swing goes ${units(fullCarry(g))}.${green}${stuck}`;
 }
 
+/** The clipboard's pages, in order. */
+const CLIP_PAGES = ["Scorecard", "This hole", "Settings", "How to play"] as const;
+const SETTINGS_PAGE = 2;
+const HOW_PAGE = 3;
+/** The lines that can be picked on the Settings page, in order. */
+const SETTING_PICKS = [
+  { id: "sound", name: "Sound" },
+  { id: "slopes", name: "Green slopes" },
+  { id: "how", name: "How to play" },
+  { id: "menu", name: "Back to the menu" },
+] as const;
+/** The clipboard while it is open: the page on top, and the picked line on the Settings page. */
+type Clip = { page: number; pick: number };
+/** What the clipboard shows besides the game: the hole's name, the date of the day's hole, the monthly hole, and the settings. */
+type ClipInfo = { title: string; date: string | null; month: { month: Month; hole: MonthHole } | null; sound: boolean; slopes: readonly PlayLook[] };
+
+/** A date key (YYYY-MM-DD, or YYYY-MM for a month) in words, such as "December 11, 2026" or "December 2026"; always in English, as the grid holds only plain characters. */
+function dateWords(key: string): string {
+  const [y, m, d] = key.split("-").map(Number);
+  return new Date(y!, m! - 1, d ?? 1).toLocaleDateString("en-US", { month: "long", year: "numeric", ...(d && { day: "numeric" }) });
+}
+
+/** "MOUNTAINS, DOWNHILL" as "Mountains, downhill". */
+const sentence = (s: string) => s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
+
+/** A label and its value, the value wrapped in a column of its own starting `col` columns in. */
+const field = (label: string, value: string, width: number, ink: Ink = "print", col = 10): Line[] =>
+  wrap(value, width - col).map((s, i): Line => [...(i ? [] : [{ at: 0, text: label, ink: "print" as const }]), { at: col, text: s, ink }]);
+
+/** Two texts at the ends of one line, or on two lines when they do not fit. */
+const ends = (a: string, b: string, width: number): Line[] =>
+  !b ? [line(a)] : a.length + b.length + 3 <= width ? [[{ at: 0, text: a, ink: "print" }, { at: width - b.length, text: b, ink: "print" }]] : [line(a), line(b)];
+
+const courseWords = (c: Course) => `${TERRAIN_NAMES[c.terrain].name}, ${(strengthChoices(c.terrain).find((s) => s.value === String(c.strength))?.label ?? "").toLowerCase()}`;
+
+/** The scorecard: the day's hole, or the month's nine with this hole shaded; a practice mode scores nothing. */
+function scorecardPage(g: Game, info: ClipInfo, width: number): Page {
+  const name = CLIP_PAGES[0];
+  if (g.mode !== "hole") {
+    const what = { range: "the range", chip: "chipping", putt: "putting" }[g.mode];
+    return { name, lines: [line(`PRACTICE: ${what.toUpperCase()}`), ruled(width), line("Nothing is scored in practice."), [], ...field("BALLS HIT", String(g.strokes), width, "pencil")] };
+  }
+  const holed = g.phase === "holed";
+  const you = holed ? scoreMark(g.strokes, g.hole.par) : "_";
+  const so = holed ? `${g.message}.` : g.strokes ? `${g.strokes} ${g.strokes === 1 ? "stroke" : "strokes"} so far.` : "Not started yet.";
+  const marks = wrap(MARKS_KEY, width).map((s) => line(s, "note"));
+  const m = info.month;
+  if (!m) {
+    const lines = [
+      ...ends(info.title.toUpperCase(), info.date?.toUpperCase() ?? "", width),
+      ruled(width),
+      ...field("COURSE", courseWords(g.hole.course), width),
+      ...field("PAR", String(g.hole.par), width),
+      ...field("YARDS", String(g.hole.length), width),
+      ...field("YOU", you, width, holed ? "pencil" : "rule"),
+      ruled(width),
+      [],
+      ...wrap(so, width).map((s) => line(s, "pencil")),
+      [],
+      ...marks,
+    ];
+    return { name, lines, say: `Scorecard. ${info.title}${info.date ? `, ${info.date}` : ""}. ${courseWords(g.hole.course)}. Par ${g.hole.par}, ${g.hole.length} yards. ${so}` };
+  }
+  const holes = m.month.holes;
+  const cur = m.hole.n - 1;
+  const par = holes.reduce((sum, h) => sum + h.par, 0);
+  const when = dateWords(m.month.key);
+  const head = ends(m.month.name.toUpperCase(), when.toUpperCase(), width);
+  let card: Line[];
+  let shade: NonNullable<Page["shades"]>[number];
+  if (width >= 65) {
+    // Nine columns across, as on a paper card.
+    const col = (i: number) => 7 + i * 6;
+    const cell = (s: string, i: number, ink: Ink): Piece => ({ at: col(i) + Math.floor((5 - s.length) / 2), text: s, ink });
+    const row = (label: string, cells: Piece[], total = ""): Line => [{ at: 0, text: label, ink: "print" }, ...cells, ...(total ? [{ at: col(9) + 1, text: total, ink: "print" as const }] : [])];
+    card = [
+      row("HOLE", holes.map((h, i) => cell(String(h.n), i, "print")), "TOT"),
+      ruled(width),
+      row("PAR", holes.map((h, i) => cell(String(h.par), i, "print")), String(par)),
+      ruled(width),
+      row("YOU", [cell(you, cur, holed ? "pencil" : "rule")]),
+    ];
+    shade = { at: col(cur), line: head.length + 1, w: 5, h: card.length };
+  } else {
+    // A phone lists the holes down the page.
+    card = [
+      line("HOLE   PAR   YOU"),
+      ...holes.map((h, i): Line => [{ at: 1, text: String(h.n), ink: "print" }, { at: 8, text: String(h.par), ink: "print" }, ...(i === cur ? [{ at: 14, text: you, ink: holed ? ("pencil" as const) : ("rule" as const) }] : [])]),
+      [{ at: 0, text: "TOT", ink: "print" }, { at: 7, text: String(par), ink: "print" }],
+    ];
+    shade = { at: 0, line: head.length + 2 + cur, w: Math.min(width, 18), h: 1 };
+  }
+  const lines = [...head, ruled(width), ...card, ruled(width), [], ...wrap(`HOLE ${m.hole.n} OF 9: ${so}`, width).map((s) => line(s, "pencil")), [], ...marks];
+  const say = `Scorecard. ${m.month.name}, ${when}, hole ${m.hole.n} of 9. Pars: ${holes.map((h) => h.par).join(", ")}; par ${par} in all. This hole: ${so}`;
+  return { name, lines, shades: [shade], say };
+}
+
+/** This hole: its type and what it is about, the course, the layout, the green, the sky, the wind and what the weather does to the ground. */
+function holePage(g: Game, info: ClipInfo, width: number): Page {
+  const name = CLIP_PAGES[1];
+  const h = g.hole;
+  if (g.mode === "range") return { name, lines: [line("THE DRIVING RANGE"), ruled(width), line(`Flat, ${h.length} yards long, with no wind.`)] };
+  const type = FEATURE_ODDS[h.feature];
+  const green = h.contour ? GREEN_NAMES[h.contour.shape] : null;
+  const ground = groundWords(g);
+  const lines = [
+    ...ends(`PAR ${h.par}  .  ${h.length} YARDS`, info.month ? `HOLE ${info.month.hole.n} OF 9` : "", width),
+    ruled(width),
+    line(type.name.toUpperCase(), "green"),
+    ...wrap(type.about, width).map((s) => line(s)),
+    [],
+    ...field("COURSE", courseWords(h.course), width),
+    ...field("LAYOUT", sentence(h.style), width),
+    ...field("GREEN", green ? `${green.name}. ${green.about}` : "Flat.", width),
+    ...field("SKY", sentence(describeSky(h.sky)), width),
+    ...field("WIND", sentence(windText(g, false).replace(/^WIND /, "")), width),
+    ...(ground ? field("GROUND", sentence(ground.long), width) : []),
+  ];
+  return { name, lines };
+}
+
+function settingsPage(info: ClipInfo, width: number, touch: boolean): Page {
+  const now = slopeWords(info.slopes);
+  const all = SLOPE_STEPS.map((step) => `${slopeWords(step) === now ? "(*)" : "( )"} ${slopeWords(step)}`).join("  ");
+  const [sound, slopes, how, menu] = SETTING_PICKS.map((p) => p.name.toUpperCase());
+  // A phone shows only the slope setting in use, wrapped under itself; each setting is picked by its first line.
+  const soundRows = field(sound!, info.sound ? "[x] on" : "[ ] off", width, "pencil", 14);
+  const slopeRows = field(slopes!, all.length <= width - 14 ? all : `(*) ${now}`, width, "pencil", 14);
+  const links = soundRows.length + slopeRows.length + 1;
+  const lines: Line[] = [
+    ...soundRows,
+    ...slopeRows,
+    [],
+    line(`${how}  >`),
+    line(`${menu}  >`),
+    [],
+    ...wrap(touch ? "Tap a line to change it." : "Up and down pick a line; Enter or space changes it. V and G change the sound and the slopes during play too.", width).map((s) => line(s, "note")),
+  ];
+  return { name: CLIP_PAGES[SETTINGS_PAGE], lines, picks: [0, soundRows.length, links, links + 1], say: `Settings. Sound: ${info.sound ? "on" : "off"}. Green slopes: ${now}. How to play. Back to the menu.` };
+}
+
+function howPage(width: number, touch: boolean): Page {
+  const rows: [string, string][] = [
+    ["SWING", touch ? "Tap Swing, or the picture, three times: start, power, then accuracy." : "Space three times: start, power, then accuracy."],
+    ["", "Stop the power at 4 for a full swing. Past 4 is an overswing."],
+    ["", "Stop the accuracy on the | line for a pure strike. Early slices, late hooks."],
+    ["AIM", touch ? "The arrow buttons aim and change the club." : "Left and right aim, with shift for big steps. Up and down change the club."],
+    ["MAP", touch ? "Tap the corner map for the full map." : "M, or a tap on the corner map, opens the full map."],
+    ["SLOPES", touch ? "The button beside the map shows the green's slopes as arrows, shading, both or neither." : "G shows the green's slopes as arrows, shading, both or neither."],
+    ["STUCK", touch ? "In trees or on rock, tap DROP twice for an unplayable ball, for one stroke." : "In trees or on rock, press U twice for an unplayable ball, for one stroke."],
+    ["CARD", touch ? "The clipboard button opens this clipboard. Swipe to turn its pages." : "C or Tab opens and closes this clipboard. Left and right turn its pages."],
+  ];
+  const lines = [...rows.flatMap(([k, v]) => field(k, v, width)), [], ...wrap("A new hole every day, the same for everyone. A new course of nine holes every month.", width).map((s) => line(s, "note"))];
+  return { name: CLIP_PAGES[HOW_PAGE], lines };
+}
+
+const clipPages = (g: Game, info: ClipInfo, width: number, touch: boolean): Page[] => [scorecardPage(g, info, width), holePage(g, info, width), settingsPage(info, width, touch), howPage(width, touch)];
+
+/** The keys or taps the open clipboard takes, for the bottom row. */
+function clipHint(clip: Clip, cols: number, touch: boolean): string {
+  if (touch) return firstFit(cols - 2, ["SWIPE OR TAP A PAGE NAME TO TURN THE PAGE, TAP OUTSIDE THE BOARD TO CLOSE", "SWIPE TO TURN, TAP OUTSIDE TO CLOSE"]);
+  return clip.page === SETTINGS_PAGE
+    ? firstFit(cols - 2, ["C: CLOSE   LEFT, RIGHT: TURN THE PAGE   UP, DOWN, ENTER: CHANGE A SETTING", "C: CLOSE   ARROWS: PAGES, SETTINGS"])
+    : firstFit(cols - 2, ["C: CLOSE   LEFT, RIGHT: TURN THE PAGE", "C: CLOSE   ARROWS: PAGES"]);
+}
+
+/** What a screen reader hears while the clipboard is open: the page, the picked setting, and how to move around. */
+function clipSpoken(pages: Page[], clip: Clip, touch: boolean): string {
+  const settings = clip.page === SETTINGS_PAGE;
+  const picked = settings ? ` Picked: ${SETTING_PICKS[clip.pick]!.name}.` : "";
+  const keys = touch
+    ? "Swipe left or up for the next page, and right or down to go back. Tap outside the board to close."
+    : `Left and right arrows turn the pages${settings ? ", up and down pick a setting, and Enter changes it" : ""}. Escape closes.`;
+  return `Clipboard, page ${clip.page + 1} of ${pages.length}. ${pageWords(pages[clip.page]!)}${picked} ${keys}`;
+}
+
 /** Space or Enter on a focused button, which the page's own key handler leaves alone. */
 const onKeys = (act: (e: React.KeyboardEvent) => void, repeat = true) => ({
   onKeyDown: (e: React.KeyboardEvent) => {
@@ -703,11 +887,10 @@ function sideBox(map: Rect, full: boolean): Rect | null {
   return full ? null : { x: map.x, y: map.y + map.h + 1, w: map.w, h: 6 };
 }
 
-type Rect = { x: number; y: number; w: number; h: number };
 /** A box on the page, in pixels. */
 type PxBox = { left: number; top: number; width: number; height: number };
 
-function draw(ctx: CanvasRenderingContext2D, screen: Screen, frame: Grid, boxes: Rect[], buckets: Map<number, number[]>) {
+function draw(ctx: CanvasRenderingContext2D, screen: Screen, frame: Grid, boxes: Rect[], fills: Fill[], buckets: Map<number, number[]>) {
   const { width, height, cellW, cellH, rows } = screen;
   const top = rows - hudRows(screen.cols);
   ctx.fillStyle = PAGE;
@@ -716,6 +899,10 @@ function draw(ctx: CanvasRenderingContext2D, screen: Screen, frame: Grid, boxes:
   ctx.fillRect(0, top * cellH, width, height - top * cellH);
   ctx.fillStyle = MAP_BG;
   for (const box of boxes) ctx.fillRect(box.x * cellW, box.y * cellH, box.w * cellW, box.h * cellH);
+  for (const f of fills) {
+    ctx.fillStyle = f.color;
+    ctx.fillRect(f.x * cellW, f.y * cellH, f.w * cellW, f.h * cellH);
+  }
   drawCells(ctx, frame, cellW, cellH, buckets);
 }
 
@@ -782,6 +969,7 @@ const SLOPE_NAMES: Record<PlayLook, string> = { arrows: "Arrows", shade: "Shadin
 /** The slope helps the g key and the slopes button step through, in this order. */
 const SLOPE_STEPS: readonly (readonly PlayLook[])[] = [PLAY_LOOKS, ["arrows"], ["shade"], []];
 const slopeWords = (looks: readonly PlayLook[]) => looks.map((l) => SLOPE_NAMES[l].toLowerCase()).join(" and ") || "off";
+const nextSlopes = (looks: readonly PlayLook[]) => SLOPE_STEPS[(SLOPE_STEPS.findIndex((s) => s.join() === looks.join()) + 1) % SLOPE_STEPS.length];
 
 /** The slopes button's face: an arrow, a shaded square, both, or a crossed-out hill, so each setting has its own shape and not only its own color. */
 function SlopesFace({ looks }: { looks: readonly PlayLook[] }) {
@@ -830,9 +1018,15 @@ export default function GolfMockup() {
     return green ? withGreen(lit, green === "flat" ? null : green) : lit;
   }, [mode, seed, monthPick, skyPick, coursePick, featurePick, green]);
   const game = React.useRef<Game | null>(null);
+  const [clip, setClip] = React.useState<Clip | null>(null);
+  /** Where the clipboard was last drawn, and the size of a cell, so a tap can find what it hit. */
+  const clipAt = React.useRef<(ClipHits & { cellW: number; cellH: number }) | null>(null);
+  /** Where a press on the open clipboard started, so lifting it can tell a tap from a swipe. */
+  const pressAt = React.useRef<{ x: number; y: number } | null>(null);
   /** What the intro and screen readers call the hole being played. */
   const title = monthPick ? `${monthPick.month.name}, hole ${monthPick.hole.n}` : "The hole of the day";
-  const live = React.useRef({ fullMap, slopes, title });
+  const info: ClipInfo = { title, date: !monthPick && seed === todayKey() ? dateWords(seed) : null, month: monthPick, sound: soundOn, slopes };
+  const live = React.useRef({ fullMap, slopes, clip, info });
   const wrapRef = React.useRef<HTMLDivElement>(null);
   const statusRef = React.useRef<HTMLDivElement>(null);
   const toolsRef = React.useRef<HTMLDivElement>(null);
@@ -848,8 +1042,8 @@ export default function GolfMockup() {
   );
 
   React.useEffect(() => {
-    live.current = { fullMap, slopes, title };
-  }, [fullMap, slopes, title]);
+    live.current = { fullMap, slopes, clip, info };
+  });
 
   React.useEffect(() => {
     if (!soundOn) return;
@@ -944,6 +1138,17 @@ export default function GolfMockup() {
     const observer = new ResizeObserver(resize);
     observer.observe(wrap);
 
+    /** Draws the open clipboard over the frame, with its keys on the bottom row, and returns its colors. */
+    const overClip = (f: Grid, scr: Screen, clip: Clip | null, pages: Page[] | null): Fill[] => {
+      clipAt.current = null;
+      if (!clip || !pages) return [];
+      const drawn = drawClipboard(f, Math.ceil(HEADER_TAB / scr.cellH), scr.rows - hudRows(scr.cols), pages, clip.page, clip.page === SETTINGS_PAGE ? clip.pick : null);
+      clipAt.current = { ...drawn.hits, cellW: scr.cellW, cellH: scr.cellH };
+      f.ch.fill(SPACE, (scr.rows - 1) * scr.cols);
+      text(f, 1, scr.rows - 1, clipHint(clip, scr.cols, touch), HUD);
+      return drawn.fills;
+    };
+
     let last = 0;
     let raf = requestAnimationFrame(function loop(now) {
       raf = requestAnimationFrame(loop);
@@ -953,9 +1158,10 @@ export default function GolfMockup() {
       last = now;
       const before = g.phase;
       tick(g, now);
-      // The map's tap area and the slopes button stay hidden until the first frame, and out of the opening flyover.
-      if (toolsRef.current) toolsRef.current.style.visibility = g.phase === "intro" || g.phase === "menu" ? "hidden" : "visible";
-      if (dropRef.current) dropRef.current.style.display = canDrop(g) && !live.current.fullMap ? "" : "none";
+      const { fullMap: full, slopes: looks, clip, info } = live.current;
+      // The map's tap area and the slopes button stay hidden until the first frame, out of the opening flyover, and under the clipboard.
+      if (toolsRef.current) toolsRef.current.style.visibility = g.phase === "intro" || g.phase === "menu" || clip ? "hidden" : "visible";
+      if (dropRef.current) dropRef.current.style.display = canDrop(g) && !full && !clip ? "" : "none";
       if (picks.current) {
         hear(g, before, now, picks.current, ears.current);
         hearSky(g, picks.current, ears.current);
@@ -966,9 +1172,9 @@ export default function GolfMockup() {
         const r = g.hole.contour && g.ball.lie === Surface.Green ? readGreen(g.hole, g.ball) : null;
         read = { hole: g.hole, at: ballAt, words: r && readWords(r) };
       }
-      const said = spoken(g, putting ? read.words : null, now, touch, live.current.title);
+      const pages = clip ? clipPages(g, info, pageWidth(screen.cols), touch) : null;
+      const said = clip && pages ? clipSpoken(pages, clip, touch) : spoken(g, putting ? read.words : null, now, touch, info.title);
       if (said && statusRef.current && statusRef.current.textContent !== said) statusRef.current.textContent = said;
-      const { fullMap: full, slopes: looks } = live.current;
       const { cols, rows } = screen;
       // A new time or weather keeps the seed but makes a new hole object, so the hole itself is part of what is cached.
       const key = `${cols}x${rows}|${g.ball.x},${g.ball.y}|${g.aim}|${g.club}|${looks.join()}`;
@@ -992,8 +1198,8 @@ export default function GolfMockup() {
         composeView(renderView(g.hole, cam, 1), frame, now / 1000);
         drawFlag(frame, cam, g.hole, now / 1000);
         if (g.phase === "menu") drawLogo(frame, Math.max(1, Math.floor(rows * 0.08)), "A NEW HOLE EVERY DAY. A NEW COURSE EVERY MONTH.", GOOD, HUD);
-        else writeHud(frame, g, now, touch, live.current.title);
-        draw(ctx, screen, frame, [], buckets);
+        else writeHud(frame, g, now, touch, info.title);
+        draw(ctx, screen, frame, [], overClip(frame, screen, clip, pages), buckets);
         return;
       }
       const showAim = g.phase === "aim" || g.phase === "power" || g.phase === "accuracy";
@@ -1030,8 +1236,8 @@ export default function GolfMockup() {
       }
       const dial = full ? null : dialBox(screen.cellH);
       if (dial) drawWindDial(frame, dial, g);
-      writeHud(frame, g, now, touch, live.current.title);
-      draw(ctx, screen, frame, [box, ...(side && !putting ? [side] : []), ...(dial ? [dial] : [])], buckets);
+      writeHud(frame, g, now, touch, info.title);
+      draw(ctx, screen, frame, [box, ...(side && !putting ? [side] : []), ...(dial ? [dial] : [])], overClip(frame, screen, clip, pages), buckets);
     });
     return () => {
       cancelAnimationFrame(raf);
@@ -1071,7 +1277,7 @@ export default function GolfMockup() {
   const stepSlopes = React.useCallback(() => {
     const g = game.current;
     if (!g?.hole.contour) return;
-    const next = SLOPE_STEPS[(SLOPE_STEPS.findIndex((s) => s.join() === slopes.join()) + 1) % SLOPE_STEPS.length];
+    const next = nextSlopes(slopes);
     setSlopes(next);
     g.notice = `Slopes: ${slopeWords(next)}`;
     g.noticeUntil = performance.now() + NOTICE_MS;
@@ -1107,6 +1313,77 @@ export default function GolfMockup() {
     if (mode === "hole") game.current = newGame(hole, mode, true);
     else setMode("hole");
   }, [hole, mode]);
+  const backToMenu = React.useCallback(() => {
+    setClip(null);
+    setMonthPick(null);
+    setSeed(todayKey());
+    setMode("hole");
+    setMenu(true);
+  }, []);
+  // The clipboard opens between swings, never during one, so it never cuts a swing short.
+  const openClip = React.useCallback(
+    (page: number) => {
+      const g = game.current;
+      if (!g || g.phase === "intro" || g.phase === "power" || g.phase === "accuracy") return;
+      sound("ui", "click");
+      setClip({ page, pick: 0 });
+    },
+    [sound],
+  );
+  const closeClip = React.useCallback(() => {
+    sound("ui", "click");
+    setClip(null);
+  }, [sound]);
+  const turnTo = React.useCallback(
+    (page: number) => {
+      if (!clip || page < 0 || page >= CLIP_PAGES.length || page === clip.page) return;
+      sound("ui", "click");
+      setClip({ page, pick: 0 });
+    },
+    [clip, sound],
+  );
+  const pickBy = React.useCallback(
+    (dir: 1 | -1) => {
+      if (clip?.page !== SETTINGS_PAGE) return;
+      const pick = clamp(clip.pick + dir, 0, SETTING_PICKS.length - 1);
+      if (pick === clip.pick) return;
+      sound("aim", "step");
+      setClip({ ...clip, pick });
+    },
+    [clip, sound],
+  );
+  const choose = React.useCallback(
+    (pick: number) => {
+      const id = SETTING_PICKS[pick]?.id;
+      sound("ui", "click");
+      if (id === "sound") setSoundOn((v) => !v);
+      if (id === "slopes") setSlopes(nextSlopes(slopes));
+      if (id === "how") setClip({ page: HOW_PAGE, pick: 0 });
+      else if (id === "menu") backToMenu();
+      else setClip({ page: SETTINGS_PAGE, pick });
+    },
+    [backToMenu, slopes, sound],
+  );
+  /** A press on the open clipboard: a swipe left or up turns to the next page and right or down goes back; a tap acts on what it hits, or closes outside the board. */
+  const pressClip = React.useCallback(
+    (from: { x: number; y: number }, to: { x: number; y: number }) => {
+      const at = clipAt.current;
+      if (!clip || !at) return;
+      const dx = to.x - from.x;
+      const dy = to.y - from.y;
+      if (Math.max(Math.abs(dx), Math.abs(dy)) >= SWIPE) return turnTo(clip.page + ((Math.abs(dx) > Math.abs(dy) ? dx : dy) < 0 ? 1 : -1));
+      const x = Math.floor(from.x / at.cellW);
+      const y = Math.floor(from.y / at.cellH);
+      const inside = (b: Rect) => x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h;
+      const page = at.pages.find((p) => inside(p.box));
+      const pick = at.picks.find((p) => inside(p.box));
+      if (page) turnTo(page.page);
+      else if (pick) choose(pick.pick);
+      else if (at.back.some(inside)) turnTo(clip.page - 1);
+      else if (!inside(at.board)) closeClip();
+    },
+    [choose, clip, closeClip, turnTo],
+  );
   // The event's own time stamp, so a busy frame on a big screen never makes a press count late.
   const swingNow = React.useCallback((at: number) => {
     const g = game.current;
@@ -1163,21 +1440,49 @@ export default function GolfMockup() {
       h: () => setPanelOpen((v) => !v),
       i: replayIntro,
       u: (e) => dropNow(e.timeStamp, false),
+      c: () => openClip(0),
+      C: () => openClip(0),
+      Tab: () => openClip(0),
+    };
+    // While the clipboard is open, the arrows turn its pages and pick settings, and nothing reaches the swing.
+    const back = () => clip && turnTo(clip.page - 1);
+    const next = () => clip && turnTo(clip.page + 1);
+    const choosePicked = () => clip?.page === SETTINGS_PAGE && choose(clip.pick);
+    const clipKeys: Record<string, (e: KeyboardEvent) => void> = {
+      ArrowLeft: back,
+      a: back,
+      A: back,
+      ArrowRight: next,
+      d: next,
+      D: next,
+      ArrowUp: () => pickBy(-1),
+      w: () => pickBy(-1),
+      W: () => pickBy(-1),
+      ArrowDown: () => pickBy(1),
+      s: () => pickBy(1),
+      S: () => pickBy(1),
+      " ": choosePicked,
+      Enter: choosePicked,
+      Escape: closeClip,
+      c: closeClip,
+      C: closeClip,
+      Tab: closeClip,
+      v: () => setSoundOn((v) => !v),
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
       // Keys act only from the page itself, so menus, dropdowns and other controls keep their own keys.
       if (e.target instanceof Element && e.target !== document.body) return;
-      const action = actions[e.key];
+      const action = (clip ? clipKeys : actions)[e.key];
       if (!action) return;
       e.preventDefault();
-      // A held key repeats, so the swing and the unplayable ball each need a fresh press.
-      if (e.repeat && (e.key === " " || e.key === "Enter" || e.key === "u")) return;
+      // A held key repeats, so the swing, the unplayable ball and the clipboard each need a fresh press.
+      if (e.repeat && [" ", "Enter", "u", "c", "C", "Tab", "Escape"].includes(e.key)) return;
       action(e);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [aimBy, clubBy, dropNow, goToday, newHole, restart, replayIntro, stepSlopes, swingNow, toggleMap]);
+  }, [aimBy, choose, clip, closeClip, clubBy, dropNow, goToday, newHole, openClip, pickBy, restart, replayIntro, stepSlopes, swingNow, toggleMap, turnTo]);
 
   const repeat = React.useRef<number | null>(null);
   const hold = (act: (held: boolean) => void) => ({
@@ -1201,14 +1506,47 @@ export default function GolfMockup() {
         <canvas
           ref={canvasRef}
           role="img"
-          aria-label="A hole of golf drawn in text characters, seen from behind the golfer. Press space three times to swing: start, power, then accuracy. Left and right arrows aim; up and down arrows change club."
-          onPointerDown={(e) => e.button === 0 && swingNow(e.timeStamp)}
+          aria-label="A hole of golf drawn in text characters, seen from behind the golfer. Press space three times to swing: start, power, then accuracy. Left and right arrows aim; up and down arrows change club. C opens the clipboard: the scorecard, this hole, settings and how to play."
+          onPointerDown={(e) => {
+            if (e.button !== 0) return;
+            if (!clip) return swingNow(e.timeStamp);
+            e.currentTarget.setPointerCapture(e.pointerId);
+            pressAt.current = { x: e.nativeEvent.offsetX, y: e.nativeEvent.offsetY };
+          }}
+          onPointerUp={(e) => {
+            const from = pressAt.current;
+            pressAt.current = null;
+            if (from) pressClip(from, { x: e.nativeEvent.offsetX, y: e.nativeEvent.offsetY });
+          }}
+          onPointerCancel={() => {
+            pressAt.current = null;
+          }}
           style={{ display: "block", width: "100%", height: "100%", touchAction: "none" }}
         />
         <Box ref={statusRef} aria-live="polite" sx={visuallyHidden} />
-        {menu ? <MainMenu today={hole} month={thisMonth} onToday={playToday} onMonthly={playMonthly} /> : null}
+        {menu && !clip ? (
+          <>
+            <MainMenu today={hole} month={thisMonth} onToday={playToday} onMonthly={playMonthly} />
+            <Stack direction="row" spacing={1} sx={{ position: "absolute", right: 8, top: HEADER_TAB }}>
+              <IconButton aria-label="How to play" onClick={() => openClip(HOW_PAGE)} sx={{ color: INK, bgcolor: "rgba(5,8,11,0.6)" }}>
+                <HelpOutlineIcon fontSize="small" />
+              </IconButton>
+              <IconButton aria-label="Settings" onClick={() => openClip(SETTINGS_PAGE)} sx={{ color: INK, bgcolor: "rgba(5,8,11,0.6)" }}>
+                <SettingsOutlinedIcon fontSize="small" />
+              </IconButton>
+            </Stack>
+          </>
+        ) : null}
         {mapAt ? (
           <Box ref={toolsRef} sx={{ position: "absolute", inset: 0, pointerEvents: "none", visibility: "hidden" }}>
+            <IconButton
+              aria-label="Open the clipboard: scorecard, this hole, settings and how to play"
+              {...keepFocus}
+              onClick={() => openClip(0)}
+              sx={{ position: "absolute", left: 50, top: HEADER_TAB, color: MUTED, bgcolor: "rgba(5,8,11,0.6)", pointerEvents: "auto" }}
+            >
+              <AssignmentOutlinedIcon fontSize="small" />
+            </IconButton>
             <ButtonBase
               aria-label={fullMap ? "Close the full map" : "Open the full map"}
               disableRipple
@@ -1274,7 +1612,7 @@ export default function GolfMockup() {
         <IconButton
           aria-label="Mockup settings"
           onClick={() => setPanelOpen((v) => !v)}
-          sx={{ position: "absolute", left: 6, top: 22, color: MUTED, bgcolor: "rgba(5,8,11,0.6)" }}
+          sx={{ position: "absolute", left: 6, top: HEADER_TAB, color: MUTED, bgcolor: "rgba(5,8,11,0.6)" }}
         >
           <TuneIcon fontSize="small" />
         </IconButton>
@@ -1420,7 +1758,7 @@ export default function GolfMockup() {
                 </Button>
               </Stack>
               <Typography variant="caption" sx={{ fontFamily: FONT_STACK, color: MUTED }}>
-                Keys: space or tap three times (start, power, accuracy), left and right aim (shift for big steps), up and down club, m or a tap on the map for the full map, g green slopes, u twice for an unplayable ball, v sound,
+                Keys: space or tap three times (start, power, accuracy), left and right aim (shift for big steps), up and down club, m or a tap on the map for the full map, g green slopes, u twice for an unplayable ball, c or Tab the clipboard, v sound,
                 r restart, n new hole, t today, i intro, h this panel. Sound starts with your first key or tap.
               </Typography>
             </Stack>
@@ -1428,7 +1766,7 @@ export default function GolfMockup() {
         ) : null}
       </Box>
       {/* Hidden rather than removed on the menu, so the play area keeps its size and the flyover never jumps. */}
-      <Stack direction="row" spacing={1} sx={{ p: 1, justifyContent: "center", borderTop: "1px solid #1a2030", visibility: menu ? "hidden" : "visible" }}>
+      <Stack direction="row" spacing={1} sx={{ p: 1, justifyContent: "center", borderTop: "1px solid #1a2030", visibility: menu || clip ? "hidden" : "visible" }}>
         <Button aria-label="Aim left" {...keepFocus} {...hold((held) => aimBy(-1, false, performance.now(), held))} {...onKeys((e) => aimBy(-1, false, e.timeStamp, e.repeat))} sx={controlSx}>
           <ChevronLeftIcon />
         </Button>
