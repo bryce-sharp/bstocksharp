@@ -13,7 +13,7 @@ export type Ink = "print" | "pencil" | "green" | "note" | "rule";
 /** A piece of a line, starting `at` columns in from the page's text edge. */
 export type Piece = { at: number; text: string; ink: Ink };
 export type Line = Piece[];
-/** A page: its lines, which of them can be picked (in order), boxes to shade (`line` counts from the first line), where the pencil writes, and words for screen readers. */
+/** A page: its lines, which of them can be picked (in order), boxes to shade (`line` counts from the first line), where the pencil writes (kept in view), and words for screen readers. */
 export type Page = { name: string; lines: Line[]; picks?: number[]; shades?: { at: number; line: number; w: number; h: number }[]; pen?: { at: number; line: number }; say?: string };
 
 /** Where things were drawn, for taps: the board, each page sticking out below the top one, each line that can be picked, and what turns back a page. */
@@ -143,9 +143,9 @@ export function drawClipboard(
   const first = paper.y + (tight ? 4 : 5);
   text(frame, left, paper.y + 3, page.name.toUpperCase(), INKS.print);
   const room = paper.h - (tight ? 5 : 8);
-  // The lines in view slide down with the picked line, so every pick can be reached.
-  const picked = pick === null ? undefined : page.picks?.[pick];
-  const from = picked === undefined ? 0 : Math.max(0, picked - room + 2);
+  // The lines in view slide down to keep the picked line, or else the line the pencil writes on, in view.
+  const keep = (pick === null ? undefined : page.picks?.[pick]) ?? page.pen?.line;
+  const from = keep === undefined ? 0 : Math.max(0, keep - room + 2);
   for (const s of page.shades ?? []) {
     const y0 = Math.max(s.line, from);
     const y1 = Math.min(s.line + s.h, from + room);

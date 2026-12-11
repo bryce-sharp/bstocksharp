@@ -744,8 +744,7 @@ function scorecardPage(g: Game, info: ClipInfo, width: number, pen: PencilState 
       [],
       ...marks,
     ];
-    const spot = holed ? { line: lines.findIndex((l) => l[0]?.text === "YOU"), at: 10 } : undefined;
-    return { name, lines, pen: spot, say: `Scorecard. ${info.title}${info.date ? `, ${info.date}` : ""}. ${courseWords(g.hole.course)}. Par ${g.hole.par}, ${g.hole.length} yards. ${result}` };
+    return { name, lines, pen: { line: lines.findIndex((l) => l[0]?.text === "YOU"), at: 10 }, say: `Scorecard. ${info.title}${info.date ? `, ${info.date}` : ""}. ${courseWords(g.hole.course)}. Par ${g.hole.par}, ${g.hole.length} yards. ${result}` };
   }
   const holes = m.month.holes;
   const cur = m.hole.n - 1;
@@ -767,7 +766,7 @@ function scorecardPage(g: Game, info: ClipInfo, width: number, pen: PencilState 
       ruled(width),
       row("YOU", [cell(you, cur, ink)]),
     ];
-    shade = { at: col(cur), line: head.length + 1, w: 5, h: card.length };
+    shade = { at: col(cur) + Math.min(0, Math.floor((5 - you.length) / 2)), line: head.length + 1, w: Math.max(5, you.length), h: card.length };
     spot = { at: col(cur) + Math.floor((5 - mark.length) / 2), line: head.length + 5 };
   } else {
     // A phone lists the holes down the page.
@@ -781,7 +780,7 @@ function scorecardPage(g: Game, info: ClipInfo, width: number, pen: PencilState 
   }
   const lines = [...head, ruled(width), ...card, ruled(width), [], ...wrap(waiting ? " " : `HOLE ${m.hole.n} OF 9: ${result}`, width).map((s) => line(s, "pencil")), [], ...marks];
   const say = `Scorecard. ${m.month.name}, ${when}, hole ${m.hole.n} of 9. Pars: ${holes.map((h) => h.par).join(", ")}; par ${par} in all. This hole: ${result}`;
-  return { name, lines, shades: [shade], pen: holed ? spot : undefined, say };
+  return { name, lines, shades: [shade], pen: spot, say };
 }
 
 /** This hole: its type and what it is about, the course, the layout, the green, the sky, the wind and what the weather does to the ground. */
@@ -852,12 +851,13 @@ const clipPages = (g: Game, info: ClipInfo, width: number, touch: boolean, pen: 
   howPage(width, touch),
 ];
 
-/** The keys or taps the open clipboard takes, for the bottom row. */
-function clipHint(clip: Clip, cols: number, touch: boolean): string {
+/** The keys or taps the open clipboard takes, for the bottom row; once the ball is holed, R plays again. */
+function clipHint(clip: Clip, cols: number, touch: boolean, holed: boolean): string {
   if (touch) return firstFit(cols - 2, ["SWIPE OR TAP A PAGE NAME TO TURN THE PAGE, TAP OUTSIDE THE BOARD TO CLOSE", "SWIPE TO TURN, TAP OUTSIDE TO CLOSE"]);
+  const again = holed ? "R: PLAY AGAIN   " : "";
   return clip.page === SETTINGS_PAGE
-    ? firstFit(cols - 2, ["C: CLOSE   LEFT, RIGHT: TURN THE PAGE   UP, DOWN, ENTER: CHANGE A SETTING", "C: CLOSE   ARROWS: PAGES, SETTINGS"])
-    : firstFit(cols - 2, ["C: CLOSE   LEFT, RIGHT: TURN THE PAGE", "C: CLOSE   ARROWS: PAGES"]);
+    ? firstFit(cols - 2, [`C: CLOSE   ${again}LEFT, RIGHT: TURN THE PAGE   UP, DOWN, ENTER: CHANGE A SETTING`, `C: CLOSE   ${again}ARROWS: PAGES, SETTINGS`])
+    : firstFit(cols - 2, [`C: CLOSE   ${again}LEFT, RIGHT: TURN THE PAGE`, `C: CLOSE   ${again}ARROWS: PAGES`]);
 }
 
 /** What a screen reader hears while the clipboard is open: the page, the picked setting, and how to move around. */
@@ -1137,7 +1137,7 @@ export default function GolfMockup() {
     // A green read rolls a putt, so it is kept until the ball or the hole changes.
     let read: { hole: Hole; at: string; words: Read } | null = null;
     // The pencil writing a holed score, for the game it belongs to.
-    let writer: { g: Game; tl: Timeline; start: number } | null = null;
+    let writer: { g: Game; tl: Timeline; start: number; opened: boolean } | null = null;
     const buckets = new Map<number, number[]>();
 
     const resize = () => {
@@ -1161,13 +1161,13 @@ export default function GolfMockup() {
     observer.observe(wrap);
 
     /** Draws the open clipboard over the frame, with its keys on the bottom row; returns its colors and the cell where the pencil writes. */
-    const overClip = (f: Grid, scr: Screen, clip: Clip | null, pages: Page[] | null): { fills: Fill[]; pen: { x: number; y: number } | null } => {
+    const overClip = (f: Grid, scr: Screen, clip: Clip | null, pages: Page[] | null, holed: boolean): { fills: Fill[]; pen: { x: number; y: number } | null } => {
       clipAt.current = null;
       if (!clip || !pages) return { fills: [], pen: null };
       const drawn = drawClipboard(f, Math.ceil(HEADER_TAB / scr.cellH), scr.rows - hudRows(scr.cols), pages, clip.page, clip.page === SETTINGS_PAGE ? clip.pick : null);
       clipAt.current = { ...drawn.hits, cellW: scr.cellW, cellH: scr.cellH };
       f.ch.fill(SPACE, (scr.rows - 1) * scr.cols);
-      text(f, 1, scr.rows - 1, clipHint(clip, scr.cols, touch), HUD);
+      text(f, 1, scr.rows - 1, clipHint(clip, scr.cols, touch, holed), HUD);
       return drawn;
     };
 
@@ -1175,7 +1175,7 @@ export default function GolfMockup() {
     let raf = requestAnimationFrame(function loop(now) {
       raf = requestAnimationFrame(loop);
       const g = game.current;
-      const gliding = writer !== null && writer.g === g && now - writer.start < writer.tl.total;
+      const gliding = writer?.g === g && live.current.clip?.page === 0 && now > writer.start && now - writer.start < writer.tl.total;
       const fps = g?.phase === "power" || g?.phase === "accuracy" || gliding ? METER_FPS : MAX_FPS;
       if (!screen || !frame || !g || now - last < 1000 / fps - 2) return;
       last = now;
@@ -1195,9 +1195,10 @@ export default function GolfMockup() {
         const r = g.hole.contour && g.ball.lie === Surface.Green ? readGreen(g.hole, g.ball) : null;
         read = { hole: g.hole, at: ballAt, words: r && readWords(r) };
       }
-      // After the ball drops, the clipboard opens on the scorecard and the pencil writes the score.
-      if (g.phase === "holed" && g.mode === "hole" && writer?.g !== g && now - g.phaseAt > PENCIL_AFTER_MS) {
-        writer = { g, tl: timeline(scoreMark(g.strokes, g.hole.par)), start: now + 250 };
+      // The pencil's clock starts when the ball drops, so a scorecard opened early waits for it; the clipboard then opens on the scorecard.
+      if (g.phase === "holed" && g.mode === "hole" && writer?.g !== g) writer = { g, tl: timeline(scoreMark(g.strokes, g.hole.par)), start: g.phaseAt + PENCIL_AFTER_MS + 250, opened: false };
+      if (writer?.g === g && !writer.opened && now - g.phaseAt > PENCIL_AFTER_MS) {
+        writer.opened = true;
         if (picks.current) playPick(picks.current, "ui", "click");
         setClip({ page: 0, pick: 0 });
       }
@@ -1229,7 +1230,7 @@ export default function GolfMockup() {
         drawFlag(frame, cam, g.hole, now / 1000);
         if (g.phase === "menu") drawLogo(frame, Math.max(1, Math.floor(rows * 0.08)), "A NEW HOLE EVERY DAY. A NEW COURSE EVERY MONTH.", GOOD, HUD);
         else writeHud(frame, g, now, touch, info.title);
-        draw(ctx, screen, frame, [], overClip(frame, screen, clip, pages).fills, buckets);
+        draw(ctx, screen, frame, [], overClip(frame, screen, clip, pages, false).fills, buckets);
         return;
       }
       const showAim = g.phase === "aim" || g.phase === "power" || g.phase === "accuracy";
@@ -1267,7 +1268,7 @@ export default function GolfMockup() {
       const dial = full ? null : dialBox(screen.cellH);
       if (dial) drawWindDial(frame, dial, g);
       writeHud(frame, g, now, touch, info.title);
-      const onClip = overClip(frame, screen, clip, pages);
+      const onClip = overClip(frame, screen, clip, pages, g.phase === "holed");
       draw(ctx, screen, frame, [box, ...(side && !putting ? [side] : []), ...(dial ? [dial] : [])], onClip.fills, buckets);
       if (pen && !pen.gone && onClip.pen) drawPencil(ctx, { x: onClip.pen.x + pen.at.x, y: onClip.pen.y + pen.at.y - 0.8 * pen.lift }, screen.cellW, screen.cellH);
     });
@@ -1504,6 +1505,19 @@ export default function GolfMockup() {
       C: closeClip,
       Tab: closeClip,
       v: () => setSoundOn((v) => !v),
+      // A new round closes the clipboard first, so R still plays again from the scorecard once the ball drops.
+      r: () => {
+        setClip(null);
+        restart();
+      },
+      n: () => {
+        setClip(null);
+        newHole();
+      },
+      t: () => {
+        setClip(null);
+        goToday();
+      },
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
