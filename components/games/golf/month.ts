@@ -93,7 +93,8 @@ export function monthTerrain(key: string): Terrain {
   const i = Math.max(0, monthIndex(key) - FIRST_MONTH);
   while (themes.length <= i) {
     const n = themes.length;
-    const waited = (t: Terrain) => n - themes.lastIndexOf(t);
+    // A theme not used yet counts as rested since before the first month.
+    const waited = (t: Terrain) => n - (themes.includes(t) ? themes.lastIndexOf(t) : -THEME_REST - 1);
     const options = TERRAINS.filter((t) => waited(t) > THEME_REST);
     themes.push(byWeight(options, (t) => waited(t) ** 2, makeRng(`golf-theme:${n}`).next()));
   }

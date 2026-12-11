@@ -572,7 +572,7 @@ function meterLine(g: Game, now: number, width: number): { s: string; colors: Rg
 /** A green read in words; null when there are no slopes to read. */
 type Read = string | null;
 
-function writeHud(frame: Grid, g: Game, now: number, touch: boolean) {
+function writeHud(frame: Grid, g: Game, now: number, touch: boolean, title: string) {
   const { cols, rows } = frame;
   const top = rows - hudRows(cols);
   const own = hudRows(cols) === 4;
@@ -642,17 +642,17 @@ function writeHud(frame: Grid, g: Game, now: number, touch: boolean) {
     const { t } = introAt(g, now);
     // From the menu the name was just on screen, so the circle in shows the day's hole at once.
     const named = t < INTRO_GREEN / 2 && !g.lead;
-    const title = named ? "fairway.exe" : t < INTRO_GREEN ? "THE HOLE OF THE DAY" : `PAR ${g.hole.par}   ${g.hole.length} YARDS`;
+    const head = named ? "fairway.exe" : t < INTRO_GREEN ? title.toUpperCase() : `PAR ${g.hole.par}   ${g.hole.length} YARDS`;
     const under = named ? "" : t < INTRO_GREEN ? describeSky(g.hole.sky) : g.hole.style;
-    banner(frame, Math.floor(rows * 0.18), title, HUD);
+    banner(frame, Math.floor(rows * 0.18), head, HUD);
     if (under) banner(frame, Math.floor(rows * 0.18) + 2, under, HUD);
   }
 }
 
 /** What a screen reader hears, since the canvas is one picture: the hole while aiming, the club, the green's read on a putt, and each shot's result. */
-function spoken(g: Game, read: Read, now: number, touch: boolean): string {
+function spoken(g: Game, read: Read, now: number, touch: boolean, title: string): string {
   if (g.phase === "menu") return `fairway.exe. A new hole every day, a new course every month. Today's hole: par ${g.hole.par}, ${g.hole.length} yards.`;
-  if (g.phase === "intro") return `The hole of the day: par ${g.hole.par}, ${g.hole.length} yards, ${g.hole.style.toLowerCase()}, ${describeSky(g.hole.sky).toLowerCase()}.`;
+  if (g.phase === "intro") return `${title}: par ${g.hole.par}, ${g.hole.length} yards, ${g.hole.style.toLowerCase()}, ${describeSky(g.hole.sky).toLowerCase()}.`;
   if (g.phase === "result" || g.phase === "holed") return `${g.message}.`;
   if (g.phase !== "aim") return "";
   if (now < g.noticeUntil) return `${g.notice}.`;
@@ -810,8 +810,6 @@ export default function GolfMockup() {
   const [seed, setSeed] = React.useState(startSeed);
   const [monthPick, setMonthPick] = React.useState(startMonthHole);
   const [menu, setMenu] = React.useState(startMenu);
-  /** Whether the first game opens on the menu; any later game starts with its flyover. */
-  const menuFirst = React.useRef(menu);
   const thisMonth = React.useMemo(() => monthPlan(todayKey().slice(0, 7)), []);
   const [mode, setMode] = React.useState<Mode>(startMode);
   const [panelOpen, setPanelOpen] = React.useState(false);
@@ -831,7 +829,9 @@ export default function GolfMockup() {
     return green ? withGreen(lit, green === "flat" ? null : green) : lit;
   }, [mode, seed, monthPick, skyPick, coursePick, featurePick, green]);
   const game = React.useRef<Game | null>(null);
-  const live = React.useRef({ fullMap, slopes });
+  /** What the intro and screen readers call the hole being played. */
+  const title = monthPick ? `${monthPick.month.name}, hole ${monthPick.hole.n}` : "The hole of the day";
+  const live = React.useRef({ fullMap, slopes, title });
   const wrapRef = React.useRef<HTMLDivElement>(null);
   const statusRef = React.useRef<HTMLDivElement>(null);
   const toolsRef = React.useRef<HTMLDivElement>(null);
@@ -847,8 +847,8 @@ export default function GolfMockup() {
   );
 
   React.useEffect(() => {
-    live.current = { fullMap, slopes };
-  }, [fullMap, slopes]);
+    live.current = { fullMap, slopes, title };
+  }, [fullMap, slopes, title]);
 
   React.useEffect(() => {
     if (!soundOn) return;
@@ -890,13 +890,12 @@ export default function GolfMockup() {
   }, [soundOn]);
 
   React.useEffect(() => {
-    // Trying another time or weather keeps the round going; another course changes the ground, so the round starts again.
+    // Another time or weather keeps the round going; another course, or opening or leaving the menu, starts it again.
     const g = game.current;
     const sameGround = g && g.hole.course.terrain === hole.course.terrain && g.hole.course.strength === hole.course.strength && g.hole.feature === hole.feature;
-    if (g && sameGround && g.mode === mode && g.hole.seed === hole.seed) g.hole = hole;
-    else game.current = newGame(hole, mode, mode === "hole", menuFirst.current);
-    menuFirst.current = false;
-  }, [hole, mode]);
+    if (g && sameGround && g.mode === mode && g.hole.seed === hole.seed && (g.phase === "menu") === menu) g.hole = hole;
+    else game.current = newGame(hole, mode, mode === "hole", menu);
+  }, [hole, mode, menu]);
 
   React.useEffect(() => {
     const query = new URLSearchParams({
@@ -905,8 +904,8 @@ export default function GolfMockup() {
       ...skyPick,
       ...(green && { green }),
       ...(slopes.join() !== PLAY_LOOKS.join() && { slopes: slopes.join(",") || "none" }),
-      ...(coursePick && { terrain: coursePick.terrain, strength: String(coursePick.strength) }),
-      ...(featurePick && { type: featurePick }),
+      ...(!monthPick && coursePick && { terrain: coursePick.terrain, strength: String(coursePick.strength) }),
+      ...(!monthPick && featurePick && { type: featurePick }),
     }).toString();
     window.history.replaceState(null, "", query ? `?${query}` : window.location.pathname);
   }, [seed, monthPick, mode, skyPick, green, slopes, coursePick, featurePick]);
@@ -966,7 +965,7 @@ export default function GolfMockup() {
         const r = g.hole.contour && g.ball.lie === Surface.Green ? readGreen(g.hole, g.ball) : null;
         read = { hole: g.hole, at: ballAt, words: r && readWords(r) };
       }
-      const said = spoken(g, putting ? read.words : null, now, touch);
+      const said = spoken(g, putting ? read.words : null, now, touch, live.current.title);
       if (said && statusRef.current && statusRef.current.textContent !== said) statusRef.current.textContent = said;
       const { fullMap: full, slopes: looks } = live.current;
       const { cols, rows } = screen;
@@ -992,7 +991,7 @@ export default function GolfMockup() {
         composeView(renderView(g.hole, cam, 1), frame, now / 1000);
         drawFlag(frame, cam, g.hole, now / 1000);
         if (g.phase === "menu") drawLogo(frame, Math.max(1, Math.floor(rows * 0.08)), "A NEW HOLE EVERY DAY. A NEW COURSE EVERY MONTH.", GOOD, HUD);
-        else writeHud(frame, g, now, touch);
+        else writeHud(frame, g, now, touch, live.current.title);
         draw(ctx, screen, frame, [], buckets);
         return;
       }
@@ -1030,7 +1029,7 @@ export default function GolfMockup() {
       }
       const dial = full ? null : dialBox(screen.cellH);
       if (dial) drawWindDial(frame, dial, g);
-      writeHud(frame, g, now, touch);
+      writeHud(frame, g, now, touch, live.current.title);
       draw(ctx, screen, frame, [box, ...(side && !putting ? [side] : []), ...(dial ? [dial] : [])], buckets);
     });
     return () => {
@@ -1097,9 +1096,11 @@ export default function GolfMockup() {
     setMonthPick({ month: thisMonth, hole: thisMonth.holes[0]! });
   }, [thisMonth]);
   const restart = React.useCallback(() => {
+    setMenu(false);
     game.current = newGame(hole, mode, false);
   }, [hole, mode]);
   const replayIntro = React.useCallback(() => {
+    setMenu(false);
     if (mode === "hole") game.current = newGame(hole, mode, true);
     else setMode("hole");
   }, [hole, mode]);
@@ -1304,7 +1305,7 @@ export default function GolfMockup() {
               <Typography variant="caption" sx={{ fontFamily: FONT_STACK, color: MUTED }}>
                 {mode === "range"
                   ? "Driving range, 320 yd, no wind"
-                  : `Hole ${seed}: par ${hole.par}, ${hole.length} yd, ${hole.style.toLowerCase()}; ${describeSky(hole.sky).toLowerCase()}`}
+                  : `${monthPick ? title : `Hole ${seed}`}: par ${hole.par}, ${hole.length} yd, ${hole.style.toLowerCase()}; ${describeSky(hole.sky).toLowerCase()}`}
               </Typography>
               {mode !== "range" ? (
                 <>
@@ -1315,30 +1316,38 @@ export default function GolfMockup() {
                       Back to the day&apos;s own sky
                     </Button>
                   ) : null}
-                  <Typography variant="caption" sx={{ fontFamily: FONT_STACK }}>
-                    Course: {TERRAIN_NAMES[hole.course.terrain].about}
-                  </Typography>
-                  <Choices
-                    label="Course"
-                    items={TERRAINS.map((t) => ({ value: t, label: TERRAIN_NAMES[t].name }))}
-                    value={hole.course.terrain}
-                    onPick={(terrain) => setCoursePick({ ...hole.course, terrain })}
-                  />
-                  <Choices
-                    label={hole.course.terrain === "mountains" ? "Hills" : "Fairway"}
-                    items={strengthChoices(hole.course.terrain)}
-                    value={String(hole.course.strength)}
-                    onPick={(v) => setCoursePick({ ...hole.course, strength: Number(v) })}
-                  />
-                  <Typography variant="caption" sx={{ fontFamily: FONT_STACK }}>
-                    Hole type: {FEATURE_ODDS[hole.feature].about}
-                  </Typography>
-                  <Choices
-                    label="Hole type"
-                    items={FEATURES.filter((f) => featureFits(f, hole.course)).map((f) => ({ value: f, label: FEATURE_ODDS[f].name }))}
-                    value={hole.feature}
-                    onPick={setFeaturePick}
-                  />
+                  {monthPick ? (
+                    <Typography variant="caption" sx={{ fontFamily: FONT_STACK, color: MUTED }}>
+                      {monthPick.month.name}, hole {monthPick.hole.n}: the month sets this hole&apos;s course and type. New hole or Today leaves the month.
+                    </Typography>
+                  ) : (
+                    <>
+                      <Typography variant="caption" sx={{ fontFamily: FONT_STACK }}>
+                        Course: {TERRAIN_NAMES[hole.course.terrain].about}
+                      </Typography>
+                      <Choices
+                        label="Course"
+                        items={TERRAINS.map((t) => ({ value: t, label: TERRAIN_NAMES[t].name }))}
+                        value={hole.course.terrain}
+                        onPick={(terrain) => setCoursePick({ ...hole.course, terrain })}
+                      />
+                      <Choices
+                        label={hole.course.terrain === "mountains" ? "Hills" : "Fairway"}
+                        items={strengthChoices(hole.course.terrain)}
+                        value={String(hole.course.strength)}
+                        onPick={(v) => setCoursePick({ ...hole.course, strength: Number(v) })}
+                      />
+                      <Typography variant="caption" sx={{ fontFamily: FONT_STACK }}>
+                        Hole type: {FEATURE_ODDS[hole.feature].about}
+                      </Typography>
+                      <Choices
+                        label="Hole type"
+                        items={FEATURES.filter((f) => featureFits(f, hole.course)).map((f) => ({ value: f, label: FEATURE_ODDS[f].name }))}
+                        value={hole.feature}
+                        onPick={setFeaturePick}
+                      />
+                    </>
+                  )}
                   {coursePick || featurePick || green ? (
                     <Button
                       size="small"
