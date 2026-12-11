@@ -38,6 +38,7 @@ import {
   dist,
   generateHole,
   generateRange,
+  heading,
   practiceSpot,
   reliefAt,
   strengthChoices,
@@ -109,7 +110,7 @@ import {
   type MapView,
   type View,
 } from "./view";
-import { MARKS_KEY, drawClipboard, line, pageWidth, pageWords, ruled, scoreMark, wrap, type ClipHits, type Fill, type Ink, type Line, type Page, type Piece, type Rect } from "./clipboard";
+import { drawClipboard, line, pageWidth, pageWords, ruled, scoreMark, wrap, type ClipHits, type Fill, type Ink, type Line, type Page, type Piece, type Rect } from "./clipboard";
 import { drawLogo } from "./logo";
 import { drawPencil, pencilAt, timeline, type PencilState, type Timeline } from "./pencil";
 import MainMenu from "./MainMenu";
@@ -466,11 +467,11 @@ function hearSky(g: Game, picks: Picks, ears: Ears) {
 
 /** The wind in words, measured against the shot: helping or against it, and which way it pushes the ball. */
 /** The wind in miles an hour, and how much of it blows along the shot and across it (left to right is positive), each from -1 to 1. */
-function windOf(g: Game): { speed: number; along: number; across: number } {
+function windOf(g: Game, up = g.aim): { speed: number; along: number; across: number } {
   const { x, y } = g.hole.wind;
   const speed = Math.hypot(x, y);
   if (!speed) return { speed, along: 0, across: 0 };
-  const d = toward(g.aim);
+  const d = toward(up);
   return { speed, along: (x * d.x + y * d.y) / speed, across: (x * d.y - y * d.x) / speed };
 }
 
@@ -521,15 +522,15 @@ const mirrored = (ch: string) => (ch === "/" ? "\\" : ch === "\\" ? "/" : ch.cha
 /** The dial's box in the top left, under the settings button: the ring, then the speed under it. */
 const dialBox = (cellH: number): Rect => ({ x: 1, y: Math.ceil(62 / cellH), w: DIAL[0].length + 2, h: DIAL.length + 1 });
 
-/** The wind dial: a ring whose top is the aim, a hand from the middle the way the wind blows (to the nearest sixteenth of a turn), and the speed. */
-function drawWindDial(frame: Grid, box: Rect, g: Game) {
+/** The wind dial: a ring whose top is the heading `up` (the aim, marked in the aim's color), a hand from the middle the way the wind blows (to the nearest sixteenth of a turn), and the speed. */
+function drawWindDial(frame: Grid, box: Rect, g: Game, up = g.aim) {
   for (let row = box.y; row < box.y + box.h; row++) frame.ch.fill(32, row * frame.cols + box.x, row * frame.cols + box.x + box.w);
   const x0 = box.x + 1;
   const mid = { x: x0 + DIAL_MID.col, y: box.y + DIAL_MID.row };
   DIAL.forEach((line, row) => text(frame, x0, box.y + row, line, DIM));
-  frame.put(mid.x, box.y, "^", AIM);
+  if (up === g.aim) frame.put(mid.x, box.y, "^", AIM);
   frame.put(mid.x, mid.y, "o", HUD);
-  const wind = windOf(g);
+  const wind = windOf(g, up);
   const speed = Math.round(wind.speed);
   const label = speed ? `${speed} MPH` : "CALM";
   text(frame, mid.x - Math.floor(label.length / 2), box.y + DIAL.length, label, HUD);
@@ -728,7 +729,6 @@ function scorecardPage(g: Game, info: ClipInfo, width: number, pen: PencilState 
   // The result waits on a blank line until the pencil has written the score.
   const waiting = holed && pen !== null && !pen.done;
   const so = waiting ? " " : result;
-  const marks = wrap(MARKS_KEY, width).map((s) => line(s, "note"));
   const m = info.month;
   if (!m) {
     const lines = [
@@ -741,8 +741,6 @@ function scorecardPage(g: Game, info: ClipInfo, width: number, pen: PencilState 
       ruled(width),
       [],
       ...wrap(so, width).map((s) => line(s, "pencil")),
-      [],
-      ...marks,
     ];
     return { name, lines, pen: { line: lines.findIndex((l) => l[0]?.text === "YOU"), at: 10 }, say: `Scorecard. ${info.title}${info.date ? `, ${info.date}` : ""}. ${courseWords(g.hole.course)}. Par ${g.hole.par}, ${g.hole.length} yards. ${result}` };
   }
@@ -778,7 +776,7 @@ function scorecardPage(g: Game, info: ClipInfo, width: number, pen: PencilState 
     shade = { at: 0, line: head.length + 2 + cur, w: Math.min(width, 18), h: 1 };
     spot = { at: 14, line: head.length + 2 + cur };
   }
-  const lines = [...head, ruled(width), ...card, ruled(width), [], ...wrap(waiting ? " " : `HOLE ${m.hole.n} OF 9: ${result}`, width).map((s) => line(s, "pencil")), [], ...marks];
+  const lines = [...head, ruled(width), ...card, ruled(width), [], ...wrap(waiting ? " " : `HOLE ${m.hole.n} OF 9: ${result}`, width).map((s) => line(s, "pencil"))];
   const say = `Scorecard. ${m.month.name}, ${when}, hole ${m.hole.n} of 9. Pars: ${holes.map((h) => h.par).join(", ")}; par ${par} in all. This hole: ${result}`;
   return { name, lines, shades: [shade], pen: spot, say };
 }
@@ -1213,12 +1211,13 @@ export default function GolfMockup() {
       if (built?.hole !== g.hole || built.key !== key) built = { hole: g.hole, key, view: renderView(g.hole, makeCamera(g.hole, g.ball, g.aim, g.club, cols, rows), 2, looks) };
       const box = mapBox(cols, rows, full);
       const mapMode = full ? fullMapMode(g.hole, g.ball, g.club) : "shot";
+      const mapFrom = mapMode === "hole" ? g.hole.tee : g.ball;
       // The whole hole never moves; the green close-up moves with the ball; the corner map also follows the aim and the club.
       const follows = { hole: "", green: ballAt, shot: `${ballAt}|${g.aim}|${g.club}` }[mapMode];
       const mapKey = `${box.w}x${box.h}|${mapMode}|${follows}|${looks.join()}`;
       if (builtMap?.hole !== g.hole || builtMap.key !== mapKey) {
         const focus = mapFocus(g.hole, g.ball, mapMode, markPoints(g.hole, g.ball, g.aim, g.club));
-        builtMap = { hole: g.hole, key: mapKey, map: renderMap(g.hole, box.w, box.h, mapMode === "hole" ? g.hole.tee : g.ball, focus, looks) };
+        builtMap = { hole: g.hole, key: mapKey, map: renderMap(g.hole, box.w, box.h, mapFrom, focus, looks) };
       }
 
       const view = built.view;
@@ -1266,11 +1265,12 @@ export default function GolfMockup() {
           upTo,
         });
       }
-      const dial = full ? null : dialBox(screen.cellH);
-      if (dial) drawWindDial(frame, dial, g);
+      // On the full map the dial turns with the map, whose top is the line from the tee or the ball to the pin.
+      const dial = dialBox(screen.cellH);
+      drawWindDial(frame, dial, g, full ? heading(mapFrom, g.hole.pin) : g.aim);
       writeHud(frame, g, now, touch, info.title);
       const onClip = overClip(frame, screen, clip, pages, g.phase === "holed");
-      draw(ctx, screen, frame, [box, ...(side && !putting ? [side] : []), ...(dial ? [dial] : [])], onClip.fills, buckets);
+      draw(ctx, screen, frame, [box, ...(side && !putting ? [side] : []), dial], onClip.fills, buckets);
       if (pen && !pen.gone && onClip.pen) drawPencil(ctx, { x: onClip.pen.x + pen.at.x, y: onClip.pen.y + pen.at.y - 0.8 * pen.lift }, screen.cellW, screen.cellH);
     });
     return () => {
