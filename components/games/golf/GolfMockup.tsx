@@ -1238,6 +1238,16 @@ export default function GolfMockup() {
     slopes,
   };
   const live = React.useRef({ fullMap, slopes, clip, info, round });
+  /** Puts a monthly hole on record: the official round the moment each ball is struck or dropped, so leaving mid-hole, even mid-flight, resumes where it lies; practice only a best holed score. */
+  const keepRound = React.useCallback((g: Game) => {
+    const m = g.monthly;
+    const saved = live.current.round;
+    const record = !m ? saved : m.official ? playOn(saved, m.n, standing(g)) : g.phase === "holed" ? practiced(saved, m.n, g.strokes) : saved;
+    if (!m || record === saved) return;
+    live.current.round = record;
+    saveRound(m.month, record);
+    setRound(record);
+  }, []);
   const wrapRef = React.useRef<HTMLDivElement>(null);
   const statusRef = React.useRef<HTMLDivElement>(null);
   const toolsRef = React.useRef<HTMLDivElement>(null);
@@ -1302,7 +1312,7 @@ export default function GolfMockup() {
     const sameGround = g && g.hole.course.terrain === hole.course.terrain && g.hole.course.strength === hole.course.strength && g.hole.feature === hole.feature;
     const sameRound = g?.monthly?.n === monthly?.n && g?.monthly?.official === monthly?.official;
     if (g && sameGround && sameRound && g.mode === mode && g.hole.seed === hole.seed && (g.phase === "menu") === menu) g.hole = hole;
-    else game.current = monthly?.official ? officialGame(hole, monthly, loadRound(monthly.month).playing) : newGame(hole, mode, mode === "hole", menu, monthly);
+    else game.current = monthly?.official ? officialGame(hole, monthly, live.current.round.playing) : newGame(hole, mode, mode === "hole", menu, monthly);
   }, [hole, mode, menu, monthPick, thisMonth]);
 
   React.useEffect(() => {
@@ -1377,15 +1387,8 @@ export default function GolfMockup() {
       last = now;
       const before = g.phase;
       tick(g, now);
-      // The official round goes on record the moment each ball is struck, so leaving mid-hole, even mid-flight, resumes where it lies; practice keeps only a best holed score.
-      const m = g.monthly;
-      const saved = live.current.round;
-      const record = !m ? saved : m.official ? playOn(saved, m.n, standing(g)) : g.phase === "holed" ? practiced(saved, m.n, g.strokes) : saved;
-      if (m && record !== saved) {
-        live.current.round = record;
-        saveRound(m.month, record);
-        setRound(record);
-      }
+      // The clock can swing a ball that runs out of accuracy, and a practice ball drops in the hole here.
+      keepRound(g);
       const { fullMap: full, slopes: looks, clip, info } = live.current;
       // The map's tap area and the slopes button stay hidden until the first frame, out of the opening flyover, and under the clipboard.
       if (toolsRef.current) toolsRef.current.style.visibility = g.phase === "intro" || g.phase === "menu" || clip ? "hidden" : "visible";
@@ -1484,7 +1487,7 @@ export default function GolfMockup() {
       cancelAnimationFrame(raf);
       observer.disconnect();
     };
-  }, [touch]);
+  }, [keepRound, touch]);
 
   const sound = React.useCallback((id: string, c: string) => picks.current && playPick(picks.current, id, c), []);
   const turning = React.useRef({ dir: 0, since: 0 });
@@ -1689,9 +1692,10 @@ export default function GolfMockup() {
       if (g.phase === "holed" && g.monthly?.official) return void (at - g.phaseAt > PENCIL_AFTER_MS && playNext());
       const before = g.phase;
       press(g, at);
+      keepRound(g);
       if (picks.current) hear(g, before, at, picks.current, ears.current);
     },
-    [playNext],
+    [keepRound, playNext],
   );
 
   const dropNow = React.useCallback((at: number, tap: boolean) => {
@@ -1703,13 +1707,15 @@ export default function GolfMockup() {
       g.notice = "No clear drop here, play it out";
       g.noticeUntil = at + 2 * NOTICE_MS;
       g.dropUntil = 0;
-    } else if (at < g.dropUntil) dropUnplayable(g, drop, at);
-    else {
+    } else if (at < g.dropUntil) {
+      dropUnplayable(g, drop, at);
+      keepRound(g);
+    } else {
       g.notice = `${tap ? "Tap" : "Press U"} again to declare it unplayable, plus one stroke`;
       g.noticeUntil = g.dropUntil = at + 2 * NOTICE_MS;
     }
     sound("ui", "click");
-  }, [sound]);
+  }, [keepRound, sound]);
 
   React.useEffect(() => {
     const left = (e: KeyboardEvent) => aimBy(-1, e.shiftKey, e.timeStamp, e.repeat);

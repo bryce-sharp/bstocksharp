@@ -1,3 +1,4 @@
+import { Surface } from "./course";
 import type { Ball } from "./shot";
 
 // The month's official round and practice bests, kept in this browser until the game has its own tables.
@@ -10,12 +11,36 @@ export type Standing = { holed: boolean; strokes: number; ball: Ball; last: Ball
 /** A month in this browser: the official score on each hole (null until holed), the hole left partway, and the best practice score on each hole. */
 export type MonthRound = { scores: (number | null)[]; playing: (Standing & { n: number }) | null; best: (number | null)[] };
 
-const empty = (): MonthRound => ({ scores: Array<null>(9).fill(null), playing: null, best: Array<null>(9).fill(null) });
+/** Nine scores from saved data; anything but a whole number of strokes reads as not played. */
+const slots = (v: unknown) =>
+  Array.from({ length: 9 }, (_, i) => {
+    const s: unknown = Array.isArray(v) ? v[i] : null;
+    return typeof s === "number" && Number.isInteger(s) && s > 0 ? s : null;
+  });
 
+const empty = (): MonthRound => ({ scores: slots(null), playing: null, best: slots(null) });
+
+const SURFACES: readonly number[] = Object.values(Surface);
+const isBall = (b: unknown): b is Ball =>
+  typeof b === "object" && b !== null && "x" in b && "y" in b && "lie" in b && Number.isFinite(b.x) && Number.isFinite(b.y) && typeof b.lie === "number" && SURFACES.includes(b.lie);
+
+/** The hole left partway from saved data, or null when it is not a whole one. */
+function readPlaying(v: unknown): MonthRound["playing"] {
+  if (typeof v !== "object" || v === null || !("n" in v) || !("strokes" in v) || !("ball" in v)) return null;
+  const { n, strokes, ball } = v;
+  const last = "last" in v && isBall(v.last) ? v.last : null;
+  return typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= 9 && typeof strokes === "number" && Number.isInteger(strokes) && strokes > 0 && isBall(ball) ? { holed: false, n, strokes, ball, last } : null;
+}
+
+/** The month's round as this browser saved it; anything missing or unreadable reads as not played. */
 export function loadRound(month: string): MonthRound {
   try {
-    const raw = localStorage.getItem(key(month));
-    return raw ? { ...empty(), ...(JSON.parse(raw) as Partial<MonthRound>) } : empty();
+    const saved: unknown = JSON.parse(localStorage.getItem(key(month)) ?? "null");
+    if (typeof saved !== "object" || saved === null) return empty();
+    const scores = slots("scores" in saved ? saved.scores : null);
+    const playing = readPlaying("playing" in saved ? saved.playing : null);
+    // A hole left partway can only be the round's next hole.
+    return { scores, playing: playing?.n === scores.indexOf(null) + 1 ? playing : null, best: slots("best" in saved ? saved.best : null) };
   } catch {
     return empty();
   }
