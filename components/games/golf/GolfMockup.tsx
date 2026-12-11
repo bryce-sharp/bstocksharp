@@ -855,9 +855,10 @@ const clipPages = (g: Game, info: ClipInfo, width: number, touch: boolean, pen: 
 function clipHint(clip: Clip, cols: number, touch: boolean, holed: boolean): string {
   if (touch) return firstFit(cols - 2, ["SWIPE OR TAP A PAGE NAME TO TURN THE PAGE, TAP OUTSIDE THE BOARD TO CLOSE", "SWIPE TO TURN, TAP OUTSIDE TO CLOSE"]);
   const again = holed ? "R: PLAY AGAIN   " : "";
+  const short = holed ? ["C: CLOSE   R: PLAY AGAIN"] : [];
   return clip.page === SETTINGS_PAGE
-    ? firstFit(cols - 2, [`C: CLOSE   ${again}LEFT, RIGHT: TURN THE PAGE   UP, DOWN, ENTER: CHANGE A SETTING`, `C: CLOSE   ${again}ARROWS: PAGES, SETTINGS`])
-    : firstFit(cols - 2, [`C: CLOSE   ${again}LEFT, RIGHT: TURN THE PAGE`, `C: CLOSE   ${again}ARROWS: PAGES`]);
+    ? firstFit(cols - 2, [`C: CLOSE   ${again}LEFT, RIGHT: TURN THE PAGE   UP, DOWN, ENTER: CHANGE A SETTING`, `C: CLOSE   ${again}ARROWS: PAGES, SETTINGS`, ...short])
+    : firstFit(cols - 2, [`C: CLOSE   ${again}LEFT, RIGHT: TURN THE PAGE`, `C: CLOSE   ${again}ARROWS: PAGES`, ...short]);
 }
 
 /** What a screen reader hears while the clipboard is open: the page, the picked setting, and how to move around. */
@@ -1526,8 +1527,8 @@ export default function GolfMockup() {
       const action = (clip ? clipKeys : actions)[e.key];
       if (!action) return;
       e.preventDefault();
-      // A held key repeats, so the swing, the unplayable ball and the clipboard each need a fresh press.
-      if (e.repeat && [" ", "Enter", "u", "c", "C", "Tab", "Escape"].includes(e.key)) return;
+      // A held key repeats, so the swing, the unplayable ball, the clipboard and a new round each need a fresh press.
+      if (e.repeat && [" ", "Enter", "u", "c", "C", "Tab", "Escape", "r", "n", "t", "i"].includes(e.key)) return;
       action(e);
     };
     window.addEventListener("keydown", onKey);
