@@ -28,6 +28,7 @@ export const DEV_GROUPS: DevGroup[] = [
       { href: "/games/fairway", name: "fairway.exe mockup", about: "A daily hole of golf in text characters, seen from behind the golfer" },
       { href: "/games/fairway/lab/sounds", name: "fairway.exe sound lab", about: "Retro, lo-fi and clean sounds for every moment, side by side" },
       { href: "/games/fairway/lab/slopes", name: "fairway.exe slope lab", about: "Every way to show a green's slopes, side by side, on any green shape" },
+      { href: "/games/fairway/lab/holes", name: "fairway.exe hole lab", about: "Every chance the daily hole is drawn from, and a map of each hole type on any course" },
     ],
   },
   {

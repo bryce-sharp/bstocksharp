@@ -14,7 +14,7 @@ import { GREEN_NAMES, GREEN_SHAPES, PARKLAND, Surface, dist, generateHole, headi
 import { GOLFERS } from "./golfers";
 import { PUTTER, SAMPLE_HZ, plannedCarry, puttLine, quarterCarries, readGreen, readWords, strike, type Ball, type Shot } from "./shot";
 import { TIMES, type TimeOfDay } from "./sky";
-import { ACCENT, Choices, INK, LINE, MUTED, PAGE } from "./ui";
+import { ACCENT, Choices, INK, LINE, MAP_BG, MUTED, PAGE } from "./ui";
 import {
   PLAY_LOOKS,
   SLOPE_LOOKS,
@@ -137,7 +137,7 @@ function paint(canvas: HTMLCanvasElement, looks: readonly SlopeLook[], scene: Sc
   }
   ctx.fillStyle = PAGE;
   ctx.fillRect(0, 0, width, height);
-  ctx.fillStyle = "#06100a";
+  ctx.fillStyle = MAP_BG;
   ctx.fillRect(box.x * cellW, box.y * CELL_H, box.w * cellW, box.h * CELL_H);
   drawCells(ctx, frame, cellW, CELL_H, cache.buckets);
 }
@@ -152,7 +152,7 @@ export default function SlopeLab() {
   const roll = React.useRef<{ shot: Shot; at: number } | null>(null);
 
   const scene = React.useMemo<Scene>(() => {
-    const hole = withGreen(withSky(generateHole(`slope-lab-${greenNo}`, { course: PARKLAND, island: false }), { time, weather: "clear" }), shape);
+    const hole = withGreen(withSky(generateHole(`slope-lab-${greenNo}`, { course: PARKLAND, feature: "none" }), { time, weather: "clear" }), shape);
     const ball = puttSpot(hole, `slope-lab-putt:${greenNo}:${puttNo}`);
     return { hole, ball, aim: heading(ball, hole.pin), words: readWords(readGreen(hole, ball)) };
   }, [shape, time, greenNo, puttNo]);
