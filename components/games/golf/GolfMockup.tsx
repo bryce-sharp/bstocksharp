@@ -51,7 +51,7 @@ import {
 } from "./course";
 import { GOLFERS, type Pose } from "./golfers";
 import { FLOOR, OVER, POWER_RATE, PURE, QUARTERS, RETURN_RATE, SWEET } from "./meter";
-import { monthHole, monthPlan, type Month, type MonthHole } from "./month";
+import { FIRST_MONTH_KEY, monthHole, monthPlan, type Month, type MonthHole } from "./month";
 import { FEATURES, FEATURE_ODDS, featureFits, type Feature } from "./odds";
 import { ACCENT, Choices, INK, LINE, MAP_BG, MUTED, PAGE } from "./ui";
 import {
@@ -723,12 +723,12 @@ function startSeed(): string {
   return new URLSearchParams(window.location.search).get("seed") ?? todayKey();
 }
 
-/** A hole of a monthly course from the URL (`month=YYYY-MM&hole=1` to `9`), or null for the day's hole. */
+/** A hole of a monthly course from the URL (`month=YYYY-MM&hole=1` to `9`, from the first month on), or null for the day's hole. */
 function startMonthHole(): { month: Month; hole: MonthHole } | null {
   const query = new URLSearchParams(window.location.search);
   const key = query.get("month") ?? "";
   const n = Number(query.get("hole"));
-  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(key) || !Number.isInteger(n) || n < 1 || n > 9) return null;
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(key) || key < FIRST_MONTH_KEY || !Number.isInteger(n) || n < 1 || n > 9) return null;
   const month = monthPlan(key);
   return { month, hole: month.holes[n - 1]! };
 }
@@ -817,8 +817,9 @@ export default function GolfMockup() {
   /** Where the corner map and the full map are on screen, so a tap on the map can open or close it and the slopes button can sit beside it. */
   const [mapAt, setMapAt] = React.useState<{ corner: PxBox; full: PxBox } | null>(null);
   const [skyPick, setSkyPick] = React.useState<Partial<Conditions>>(startSky);
-  const [coursePick, setCoursePick] = React.useState<Course | null>(startCourse);
-  const [featurePick, setFeaturePick] = React.useState<Feature | null>(startFeature);
+  // A monthly hole keeps the month's course and type, so a link's course and type picks only count without a month.
+  const [coursePick, setCoursePick] = React.useState<Course | null>(() => (monthPick ? null : startCourse()));
+  const [featurePick, setFeaturePick] = React.useState<Feature | null>(() => (monthPick ? null : startFeature()));
   const [soundOn, setSoundOn] = React.useState(true);
   const [green, setGreen] = React.useState<GreenShape | "flat" | null>(startGreen);
   const [slopes, setSlopes] = React.useState<readonly PlayLook[]>(startSlopes);
@@ -1093,6 +1094,8 @@ export default function GolfMockup() {
   // Until the monthly clipboard is built, Play Monthly opens the month's first hole.
   const playMonthly = React.useCallback(() => {
     setMenu(false);
+    setCoursePick(null);
+    setFeaturePick(null);
     setMonthPick({ month: thisMonth, hole: thisMonth.holes[0]! });
   }, [thisMonth]);
   const restart = React.useCallback(() => {
@@ -1313,7 +1316,7 @@ export default function GolfMockup() {
                   <Choices label="Weather" items={labelled(WEATHERS)} value={hole.sky.weather} onPick={(weather) => setSkyPick((p) => ({ ...p, weather }))} />
                   {Object.keys(skyPick).length ? (
                     <Button size="small" variant="text" onClick={() => setSkyPick({})} sx={{ color: ACCENT, alignSelf: "flex-start" }}>
-                      Back to the day&apos;s own sky
+                      {monthPick ? "Back to the hole's own sky" : "Back to the day's own sky"}
                     </Button>
                   ) : null}
                   {monthPick ? (
@@ -1359,7 +1362,7 @@ export default function GolfMockup() {
                       }}
                       sx={{ color: ACCENT, alignSelf: "flex-start" }}
                     >
-                      Back to the day&apos;s own hole
+                      {monthPick ? "Back to the hole's own green" : "Back to the day's own hole"}
                     </Button>
                   ) : null}
                   <Typography variant="caption" sx={{ fontFamily: FONT_STACK }}>

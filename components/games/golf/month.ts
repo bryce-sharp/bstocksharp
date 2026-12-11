@@ -82,8 +82,9 @@ const monthIndex = (key: string) => {
   return y! * 12 + m! - 1;
 };
 
-/** The first month of themes; each month's theme depends on the months before it. */
-const FIRST_MONTH = monthIndex("2026-01");
+/** The first month of the monthly 9; each month's theme depends on the months before it. */
+export const FIRST_MONTH_KEY = "2026-01";
+const FIRST_MONTH = monthIndex(FIRST_MONTH_KEY);
 /** A theme comes back no sooner than this many months after it was used. */
 const THEME_REST = 3;
 const themes: Terrain[] = [];
